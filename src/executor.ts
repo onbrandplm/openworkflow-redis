@@ -1,6 +1,9 @@
 /** A plain Redis command: name followed by its arguments. */
 export type RedisCommand = [string, ...Array<string | number>];
 
+/** Wait for a wake-up heard since listening began, or for the timeout. */
+export type WakeWait = (timeoutMs: number) => Promise<void>;
+
 /**
  * The transport seam. Everything above it (scripts, keys, payloads,
  * retention) is shared between transports.
@@ -14,8 +17,14 @@ export interface RedisExecutor {
   ): Promise<unknown>;
   /** Run plain commands in one round trip; raw replies in order. */
   batch(commands: Array<RedisCommand>): Promise<Array<unknown>>;
-  /** Resolve when `channel` gets a message or `timeoutMs` passes. Absent when the transport cannot wait. */
-  waitForWake?(channel: string, timeoutMs: number): Promise<void>;
+  /**
+   * Start listening on `channel`. Resolves, once subscribed, to a wait
+   * function: it resolves when a message has arrived since this call, when
+   * `timeoutMs` passes, or when the executor closes. Listening before the
+   * check that precedes the wait means a message in between is not missed.
+   * Absent when the transport cannot wait.
+   */
+  listenForWake?(channel: string): Promise<WakeWait>;
   /** Release anything the executor opened itself; never the caller's client. */
   close(): Promise<void>;
 }

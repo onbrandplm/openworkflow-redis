@@ -65,7 +65,7 @@ end
 
 after_claim(now)
 
-local reply = { runs = claimed, n = #claimed }
+local reply = { runs = claimed, n = #claimed, now = now }
 for _, queue in ipairs({ P .. ':claim:pending', P .. ':claim:running' }) do
   local head = redis.call('ZRANGE', queue, 0, 0, 'WITHSCORES')
   if #head > 0 then

@@ -1,6 +1,6 @@
 import type { Cluster, Redis } from "ioredis";
 
-import type { RedisCommand, RedisExecutor } from "../executor.js";
+import type { RedisCommand, RedisExecutor, WakeWait } from "../executor.js";
 import { SCRIPTS } from "../scripts/index.js";
 
 type ScriptCommand = (...args: Array<string | number>) => Promise<unknown>;
@@ -8,6 +8,13 @@ type ScriptCommand = (...args: Array<string | number>) => Promise<unknown>;
 /** Runs scripts and commands over an ioredis (TCP) client. */
 export class IoredisExecutor implements RedisExecutor {
   private readonly redis: Redis | Cluster;
+  /** Connection for wake-up messages; opened on first use, owned by this executor. */
+  private subscriber: Redis | Cluster | null = null;
+  private readonly subscriptions = new Map<string, Promise<unknown>>();
+  /** Messages heard per channel. */
+  private readonly heard = new Map<string, number>();
+  private readonly waiters = new Map<string, Set<() => void>>();
+  private closed = false;
 
   constructor(redis: Redis | Cluster) {
     this.redis = redis;
@@ -37,7 +44,51 @@ export class IoredisExecutor implements RedisExecutor {
     );
   }
 
+  async listenForWake(channel: string): Promise<WakeWait> {
+    if (!this.subscriber) {
+      this.subscriber = this.redis.duplicate();
+      this.subscriber.on("message", (from: string) => {
+        this.heard.set(from, (this.heard.get(from) ?? 0) + 1);
+        this.release(from);
+      });
+    }
+    let subscribed = this.subscriptions.get(channel);
+    if (!subscribed) {
+      subscribed = this.subscriber.subscribe(channel);
+      this.subscriptions.set(channel, subscribed);
+    }
+    await subscribed;
+
+    const heardBefore = this.heard.get(channel) ?? 0;
+    return (timeoutMs) =>
+      new Promise((resolve) => {
+        if (this.closed || (this.heard.get(channel) ?? 0) > heardBefore) {
+          resolve();
+          return;
+        }
+        const waiters = this.waiters.get(channel) ?? new Set();
+        this.waiters.set(channel, waiters);
+        const done = (): void => {
+          clearTimeout(timer);
+          waiters.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, timeoutMs);
+        waiters.add(done);
+      });
+  }
+
+  private release(channel: string): void {
+    for (const done of this.waiters.get(channel) ?? []) done();
+  }
+
   async close(): Promise<void> {
-    // the caller owns the client
+    this.closed = true;
+    for (const channel of this.waiters.keys()) this.release(channel);
+    const subscriber = this.subscriber;
+    this.subscriber = null;
+    this.subscriptions.clear();
+    // only the connection this executor opened; the caller owns the client
+    if (subscriber) await subscriber.quit();
   }
 }

@@ -12,6 +12,16 @@ export interface ClaimManyResult {
   runs: Array<WorkflowRun>;
   /** When the next unclaimed run becomes available (epoch ms), if any. */
   nextAvailableAt: number | null;
+  /** The server's clock when the claim ran (epoch ms). */
+  now: number;
+}
+
+/** Waiting for work instead of returning an empty claim. */
+export interface ClaimWait {
+  /** Longest wait, in milliseconds. */
+  waitMs: number;
+  /** Start listening for wake-ups; see `RedisExecutor.listenForWake`. */
+  listen: () => Promise<(timeoutMs: number) => Promise<void>>;
 }
 
 type ClaimMany = (requests: Array<ClaimRequest>) => Promise<ClaimManyResult>;
@@ -28,11 +38,19 @@ interface Pending {
  */
 export class ClaimBatcher {
   private readonly claimMany: ClaimMany;
+  private readonly wait: ClaimWait | null;
   private queue: Array<Pending> = [];
   private scheduled = false;
+  private stopped = false;
 
-  constructor(claimMany: ClaimMany) {
+  constructor(claimMany: ClaimMany, wait?: ClaimWait) {
     this.claimMany = claimMany;
+    this.wait = wait && wait.waitMs > 0 ? wait : null;
+  }
+
+  /** Stop waiting: claims in progress resolve without another attempt. */
+  stop(): void {
+    this.stopped = true;
   }
 
   claim(request: ClaimRequest): Promise<WorkflowRun | null> {
@@ -64,9 +82,18 @@ export class ClaimBatcher {
 
   private async send(group: Array<Pending>): Promise<void> {
     try {
-      const { runs } = await this.claimMany(
-        group.map((pending) => pending.request),
-      );
+      const requests = group.map((pending) => pending.request);
+      // listen before claiming, so a wake-up between the claim and the wait
+      // is not missed
+      const waitForWake = this.wait ? await this.wait.listen() : null;
+      let { runs, nextAvailableAt, now } = await this.claimMany(requests);
+      if (runs.length === 0 && this.wait && waitForWake && !this.stopped) {
+        // wake for new work, or when the next delayed run or lease is due
+        const untilDue =
+          nextAvailableAt === null ? this.wait.waitMs : nextAvailableAt - now;
+        await waitForWake(Math.max(1, Math.min(this.wait.waitMs, untilDue)));
+        if (!this.stopped) ({ runs } = await this.claimMany(requests));
+      }
       const byWorker = new Map(runs.map((run) => [run.workerId, run]));
       for (const pending of group) {
         pending.resolve(byWorker.get(pending.request.workerId) ?? null);

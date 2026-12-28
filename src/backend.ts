@@ -116,7 +116,17 @@ export class BackendCore implements Backend {
   /** Retention options as scripts take them (ARGV[2]). */
   protected readonly retention: string;
 
-  constructor(executor: RedisExecutor, options: BackendOptions) {
+  /**
+   * @param executor - Transport
+   * @param options - Backend options
+   * @param transport - Options only some transports support
+   * @param transport.claimWaitMs - Longest an empty claim waits for work
+   */
+  constructor(
+    executor: RedisExecutor,
+    options: BackendOptions,
+    transport: { claimWaitMs?: number } = {},
+  ) {
     this.executor = executor;
     this.namespaceId = options.namespaceId ?? DEFAULT_NAMESPACE_ID;
     this.keyPrefix = options.keyPrefix ?? "ow";
@@ -129,7 +139,17 @@ export class BackendCore implements Backend {
       },
       (_key, value: unknown) => value ?? undefined,
     );
-    this.claims = new ClaimBatcher((requests) => this.claimMany(requests));
+    const claimWaitMs = transport.claimWaitMs ?? 0;
+    if (!Number.isFinite(claimWaitMs) || claimWaitMs < 0) {
+      throw new RangeError("claimWaitMs must be a non-negative number");
+    }
+    const listen = executor.listenForWake?.bind(executor);
+    this.claims = new ClaimBatcher(
+      (requests) => this.claimMany(requests),
+      listen && claimWaitMs > 0
+        ? { waitMs: claimWaitMs, listen: () => listen(this.keys.wake) }
+        : undefined,
+    );
     this.maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
     this.oversizedPayload = options.oversizedPayload ?? "error";
   }
@@ -458,7 +478,7 @@ export class BackendCore implements Backend {
     const reply = (await this.call("owClaimRuns", {
       workerIds: requests.map((request) => request.workerId),
       leaseMs: requests[0]?.leaseDurationMs ?? 0,
-    })) as { runs?: unknown; nextAvailableAt?: number };
+    })) as { runs?: unknown; nextAvailableAt?: number; now: number };
     // cjson encodes an empty table as an object
     const claimed = Array.isArray(reply.runs)
       ? (reply.runs as Array<{ run: Row }>)
@@ -466,6 +486,7 @@ export class BackendCore implements Backend {
     return {
       runs: await Promise.all(claimed.map(({ run }) => this.toRun(run))),
       nextAvailableAt: reply.nextAvailableAt ?? null,
+      now: reply.now,
     };
   }
 
@@ -895,6 +916,7 @@ export class BackendCore implements Backend {
   // ---- lifecycle ----------------------------------------------------------
 
   async stop(): Promise<void> {
+    this.claims.stop();
     await this.executor.close();
   }
 }
