@@ -284,6 +284,12 @@ Upstash database.
 No comparison with the PostgreSQL or SQLite backends was run. Measure your own
 workload before assuming this is faster for it.
 
+## Examples
+
+[examples/](examples) is a runnable demo: two workers, the OpenWorkflow
+dashboard, a cron job, PDF invoices, emails through Mailpit, retries, a human
+approval signal, and a command to start each job.
+
 ## Development
 
 ```sh

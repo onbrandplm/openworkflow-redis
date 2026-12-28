@@ -21,3 +21,9 @@ services:
       - "8079:80"
     depends_on:
       - redis
+  # catches the emails the examples send; read them at http://localhost:8025
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "1025:1025"
+      - "8025:8025"

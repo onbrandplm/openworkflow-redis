@@ -1,0 +1,33 @@
+{
+  "name": "openworkflow-redis-examples",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dashboard": "openworkflow --no-telemetry dashboard --port 3999",
+    "dev": "concurrently -n worker-a,worker-b,dashboard -c blue,magenta,green \"WORKER_NAME=worker-a npm run worker\" \"WORKER_NAME=worker-b npm run worker\" \"npm run dashboard\"",
+    "trigger": "tsx src/trigger.ts",
+    "typecheck": "tsc --noEmit",
+    "worker": "tsx src/worker.ts"
+  },
+  "dependencies": {
+    "@openworkflow/cli": "^0.6.1",
+    "@openworkflow/dashboard": "^0.1.13",
+    "@react-email/components": "^1.0.12",
+    "@react-email/render": "^2.3.2",
+    "ioredis": "^5.0.0",
+    "nodemailer": "^11.4.1",
+    "openworkflow": "^0.12.0",
+    "openworkflow-redis": "file:..",
+    "pdf-lib": "^1.17.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/nodemailer": "^8.0.2",
+    "@types/react": "^19.0.0",
+    "concurrently": "^10.1.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3"
+  }
+}
