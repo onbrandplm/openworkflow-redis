@@ -304,19 +304,25 @@ plus tests for payload limits, retention, claim batching and waiting, and
 cross-transport use. `REDIS_URL`, `UPSTASH_URL` and `UPSTASH_TOKEN` override
 the defaults.
 
-### Releasing
+### Commits and releases
 
-CI runs on every pull request and push to `main`. To release, set the version
-in `package.json`, merge, then push a matching tag:
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org)
+(`fix: ...`, `feat: ...`, `docs: ...`). A git hook checks each commit locally,
+and CI checks every pull request title. Squash-merge pull requests, so the
+title becomes the commit on `main`.
 
-```sh
-git tag v0.1.0 && git push origin v0.1.0
-```
+Releases are driven by those commits:
 
-The release workflow reruns CI, publishes to npm with provenance, and creates
-a GitHub release with generated notes. It needs an `NPM_TOKEN` repository
-secret. A version with a hyphen (`0.2.0-beta.1`) is published under the `next`
-tag.
+1. On each push to `main`, release-please opens or updates a release pull
+   request. It bumps the version in `package.json` and writes `CHANGELOG.md`:
+   `fix` is a patch, `feat` a minor, and `feat!` or a `BREAKING CHANGE` footer
+   a major (a minor while the version is below 1.0).
+2. Merging that pull request creates the `vX.Y.Z` tag and the GitHub release,
+   reruns CI, and publishes to npm with provenance.
+
+One-time setup on GitHub: add an `NPM_TOKEN` repository secret, and allow
+Actions to create pull requests (Settings → Actions → General → Workflow
+permissions).
 
 ## License
 

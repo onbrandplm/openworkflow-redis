@@ -11,5 +11,8 @@ export default defineConfig({
     ".superpowers",
     "docs/superpowers",
     "examples/out",
+    // written by release-please
+    "CHANGELOG.md",
+    ".release-please-manifest.json",
   ],
 });
