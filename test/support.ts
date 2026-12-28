@@ -10,7 +10,7 @@ import { BackendRedis } from "../src/ioredis/index.js";
 import type { BackendRedisOptions } from "../src/ioredis/index.js";
 
 /** Redis for the tests; `docker compose up -d` serves it on this port. */
-export const REDIS_URL = process.env["REDIS_URL"] ?? "redis://localhost:6399";
+export const REDIS_URL = process.env["REDIS_URL"] ?? "redis://127.0.0.1:6399";
 
 /**
  * Open a TCP connection to the test Redis.
