@@ -75,9 +75,12 @@ describe("claims and leases", () => {
     const claimed = claims.filter((run) => run !== null);
     expect(claimed).toHaveLength(3);
     expect(new Set(claimed.map((run) => run.id)).size).toBe(3);
-    for (const [index, run] of claims.entries()) {
-      if (run) expect(run.workerId).toBe(workerIds[index]);
-    }
+    // every claimed run went to the slot that asked for it
+    expect(
+      claims.map(
+        (run, index) => run === null || run.workerId === workerIds[index],
+      ),
+    ).toEqual(workerIds.map(() => true));
   });
 
   test("a worker that lost its lease cannot write; the new owner can", async () => {

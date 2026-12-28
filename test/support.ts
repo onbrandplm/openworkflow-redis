@@ -3,6 +3,9 @@ import { BackendRedis } from "../src/ioredis/index.js";
 import type { BackendRedisOptions } from "../src/ioredis/index.js";
 import { Redis } from "ioredis";
 import { randomUUID } from "node:crypto";
+import type { OpenWorkflow } from "openworkflow";
+import { isTerminalStatus } from "openworkflow/backend";
+import type { Backend, StepAttempt, WorkflowRun } from "openworkflow/backend";
 
 /** Redis for the tests; `docker compose up -d` serves it on this port. */
 export const REDIS_URL = process.env["REDIS_URL"] ?? "redis://localhost:6399";
@@ -42,3 +45,46 @@ export async function flushNamespace(
 }
 
 export type { BackendOptions };
+
+/**
+ * Tick a worker until the run reaches a final status.
+ * @param client - OpenWorkflow client
+ * @param backend - Backend
+ * @param workflowRunId - Run to finish
+ * @returns The finished run
+ */
+export async function finish(
+  client: OpenWorkflow,
+  backend: Backend,
+  workflowRunId: string,
+): Promise<WorkflowRun> {
+  const worker = client.newWorker();
+  const deadline = performance.now() + 10_000;
+  try {
+    while (performance.now() < deadline) {
+      await worker.tick();
+      const run = await backend.getWorkflowRun({ workflowRunId });
+      if (run && isTerminalStatus(run.status)) return run;
+      await new Promise((resolve) => {
+        setTimeout(resolve, 5);
+      });
+    }
+    throw new Error(`Workflow run ${workflowRunId} did not finish`);
+  } finally {
+    await worker.stop();
+  }
+}
+
+/**
+ * List a run's step attempts.
+ * @param backend - Backend
+ * @param workflowRunId - Run id
+ * @returns Step attempts, oldest first
+ */
+export async function history(
+  backend: Backend,
+  workflowRunId: string,
+): Promise<Array<StepAttempt>> {
+  const result = await backend.listStepAttempts({ workflowRunId, limit: 1000 });
+  return result.data;
+}

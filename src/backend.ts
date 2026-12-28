@@ -22,6 +22,8 @@ import {
   DEFAULT_PAGINATION_PAGE_SIZE,
   DEFAULT_RUN_IDEMPOTENCY_PERIOD_MS,
   isTerminalStatus,
+  nextScheduleOccurrence,
+  prepareWorkflowRerun,
   requireRow,
   resolveCancelWorkflowRunConflict,
   toWorkflowRunCounts,
@@ -123,7 +125,6 @@ export class BackendCore implements Backend {
    * @param value - Payload
    * @returns JSON text, or undefined for null
    */
-  // oxlint-disable-next-line typescript/require-await -- chunk uploads will await
   protected async encode(
     field: string,
     value: JsonValue | null | undefined,
@@ -147,17 +148,14 @@ export class BackendCore implements Backend {
     return encodeError(error, this.maxPayloadBytes);
   }
 
-  // oxlint-disable-next-line typescript/require-await -- chunk reads will await
   protected async toRun(row: Row): Promise<WorkflowRun> {
     return rowToWorkflowRun(row);
   }
 
-  // oxlint-disable-next-line typescript/require-await -- chunk reads will await
   protected async toStep(row: Row): Promise<StepAttempt> {
     return rowToStepAttempt(row);
   }
 
-  // oxlint-disable-next-line typescript/require-await -- chunk reads will await
   protected async toSchedule(row: Row): Promise<WorkflowSchedule> {
     return rowToWorkflowSchedule(row);
   }
@@ -254,10 +252,33 @@ export class BackendCore implements Backend {
     );
   }
 
-  rerunWorkflowRun(
-    _params: Readonly<RerunWorkflowRunParams>,
+  async rerunWorkflowRun(
+    request: Readonly<RerunWorkflowRunParams>,
   ): Promise<WorkflowRun> {
-    return notImplemented();
+    const source = await this.getWorkflowRun({
+      workflowRunId: request.workflowRunId,
+    });
+    const steps =
+      request.fromStep === null
+        ? []
+        : asRows(
+            await this.call("owListSteps", {
+              runId: request.workflowRunId,
+              desc: false,
+              limit: MAX_RERUN_STEPS,
+            }),
+          ).map((row) => rowToStepAttempt(stripPayloads(row)));
+    const { params, stepIndex } = prepareWorkflowRerun(source, request, steps);
+    const row = asRow(
+      await this.call("owRerun", {
+        run: await this.runFields(randomUUID(), params),
+        sourceId: request.workflowRunId,
+        stepIndex: stepIndex ?? undefined,
+        newIds: stepIndex === null ? [] : steps.map(() => randomUUID()),
+      }),
+    );
+    requireRow(row, "create workflow run");
+    return await this.toRun(row);
   }
 
   async claimWorkflowRun(
@@ -441,90 +462,257 @@ export class BackendCore implements Backend {
 
   // ---- step attempts ------------------------------------------------------
 
-  createStepAttempt(
-    _params: Readonly<CreateStepAttemptParams>,
+  async createStepAttempt(
+    params: Readonly<CreateStepAttemptParams>,
   ): Promise<StepAttempt> {
-    return notImplemented();
+    const { context } = params;
+    const row = asRow(
+      await this.call("owCreateStep", {
+        runId: params.workflowRunId,
+        workerId: params.workerId,
+        step: {
+          id: randomUUID(),
+          namespaceId: this.namespaceId,
+          stepName: params.stepName,
+          stepIndex:
+            params.stepIndex === null || params.stepIndex === undefined
+              ? undefined
+              : String(params.stepIndex),
+          kind: params.kind,
+          config: await this.encode("config", params.config),
+          // safety: step attempt contexts are plain JSON objects.
+          context: await this.encode("context", context as JsonValue | null),
+        },
+        // indexes the attempt so sendSignal can find it
+        signal: context?.kind === "signal-wait" ? context.signal : undefined,
+      }),
+    );
+    requireRow(row, "create step attempt");
+    return await this.toStep(row);
   }
 
-  getStepAttempt(
-    _params: Readonly<GetStepAttemptParams>,
+  async getStepAttempt(
+    params: Readonly<GetStepAttemptParams>,
   ): Promise<StepAttempt | null> {
-    return notImplemented();
+    const row = asRow(
+      await this.call("owGetStep", { id: params.stepAttemptId }),
+    );
+    return row ? await this.toStep(row) : null;
   }
 
-  listStepAttempts(
-    _params: Readonly<ListStepAttemptsParams>,
+  async listStepAttempts(
+    params: Readonly<ListStepAttemptsParams>,
   ): Promise<PaginatedResponse<StepAttempt>> {
-    return notImplemented();
+    const limit = params.limit ?? DEFAULT_PAGINATION_PAGE_SIZE;
+    const cursor = decodeListCursor(params);
+    const rows = asRows(
+      await this.call("owListSteps", {
+        runId: params.workflowRunId,
+        // oldest first; a `before` cursor walks the other way
+        desc: !!params.before,
+        cursorScore: cursor ? String(cursor.createdAt.getTime()) : undefined,
+        cursorMember: cursor
+          ? stepMember(cursor.stepIndex ?? null, cursor.id)
+          : undefined,
+        limit: limit + 1,
+      }),
+    );
+    const steps = await Promise.all(rows.map((row) => this.toStep(row)));
+    return buildPaginatedResponse(
+      steps,
+      limit,
+      !!params.after,
+      !!params.before,
+    );
   }
 
-  completeStepAttempt(
-    _params: Readonly<CompleteStepAttemptParams>,
+  async completeStepAttempt(
+    params: Readonly<CompleteStepAttemptParams>,
   ): Promise<StepAttempt> {
-    return notImplemented();
+    const row = asRow(
+      await this.call("owCompleteStep", {
+        runId: params.workflowRunId,
+        stepId: params.stepAttemptId,
+        workerId: params.workerId,
+        output: await this.encode("output", params.output),
+      }),
+    );
+    requireRow(row, "mark step attempt completed");
+    return await this.toStep(row);
   }
 
-  failStepAttempt(
-    _params: Readonly<FailStepAttemptParams>,
+  async failStepAttempt(
+    params: Readonly<FailStepAttemptParams>,
   ): Promise<StepAttempt> {
-    return notImplemented();
+    const row = asRow(
+      await this.call("owFailStep", {
+        runId: params.workflowRunId,
+        stepId: params.stepAttemptId,
+        workerId: params.workerId,
+        error: this.encodeError(params.error),
+      }),
+    );
+    requireRow(row, "mark step attempt failed");
+    return await this.toStep(row);
   }
 
-  setStepAttemptChildWorkflowRun(
-    _params: Readonly<SetStepAttemptChildWorkflowRunParams>,
+  async setStepAttemptChildWorkflowRun(
+    params: Readonly<SetStepAttemptChildWorkflowRunParams>,
   ): Promise<StepAttempt> {
-    return notImplemented();
+    const row = asRow(
+      await this.call("owSetStepChild", {
+        runId: params.workflowRunId,
+        stepId: params.stepAttemptId,
+        workerId: params.workerId,
+        childNamespaceId: params.childWorkflowRunNamespaceId,
+        childId: params.childWorkflowRunId,
+      }),
+    );
+    requireRow(row, "set step attempt child workflow run");
+    return await this.toStep(row);
   }
 
   // ---- signals ------------------------------------------------------------
 
-  sendSignal(_params: Readonly<SendSignalParams>): Promise<SendSignalResult> {
-    return notImplemented();
+  async sendSignal(
+    params: Readonly<SendSignalParams>,
+  ): Promise<SendSignalResult> {
+    // safety: owSendSignal replies with this shape.
+    const reply = (await this.call("owSendSignal", {
+      signal: params.signal,
+      data: await this.encode("data", params.data),
+      idempotencyKey: params.idempotencyKey ?? undefined,
+    })) as { workflowRunIds?: unknown };
+    // cjson encodes an empty table as an object
+    return {
+      workflowRunIds: Array.isArray(reply.workflowRunIds)
+        ? (reply.workflowRunIds as Array<string>)
+        : [],
+    };
   }
 
-  getSignalDelivery(
-    _params: Readonly<GetSignalDeliveryParams>,
+  async getSignalDelivery(
+    params: Readonly<GetSignalDeliveryParams>,
   ): Promise<JsonValue | undefined> {
-    return notImplemented();
+    const row = asRow(
+      await this.call("owGetSignalDelivery", { stepId: params.stepAttemptId }),
+    );
+    if (!row) return undefined;
+    return row["data"] === undefined
+      ? null
+      : // safety: the data field holds JSON text written by sendSignal.
+        (JSON.parse(row["data"]) as JsonValue);
   }
 
   // ---- schedules ----------------------------------------------------------
 
-  upsertWorkflowSchedule(
-    _params: Readonly<WorkflowScheduleDefinition>,
+  async upsertWorkflowSchedule(
+    params: Readonly<WorkflowScheduleDefinition>,
   ): Promise<WorkflowSchedule> {
-    return notImplemented();
+    const row = asRow(
+      await this.call("owUpsertSchedule", {
+        schedule: {
+          id: params.id,
+          namespaceId: this.namespaceId,
+          workflowName: params.workflowName,
+          input: await this.encode("input", params.input),
+          cron: params.cron,
+          timezone: params.timezone,
+        },
+        nextRunAt: toMs(nextScheduleOccurrence(params, new Date())),
+      }),
+    );
+    requireRow(row, "register schedule");
+    return await this.toSchedule(row);
   }
 
-  getWorkflowSchedule(
-    _params: Readonly<WorkflowScheduleIdParams>,
+  async getWorkflowSchedule(
+    params: Readonly<WorkflowScheduleIdParams>,
   ): Promise<WorkflowSchedule | null> {
-    return notImplemented();
+    const row = asRow(
+      await this.call("owGetSchedule", { id: params.workflowScheduleId }),
+    );
+    return row ? await this.toSchedule(row) : null;
   }
 
-  listWorkflowSchedules(
-    _params: Readonly<PaginationOptions>,
+  async listWorkflowSchedules(
+    params: Readonly<PaginationOptions>,
   ): Promise<PaginatedResponse<WorkflowSchedule>> {
-    return notImplemented();
+    const limit = params.limit ?? DEFAULT_PAGINATION_PAGE_SIZE;
+    const cursor = decodeListCursor(params);
+    const rows = asRows(
+      await this.call("owListSchedules", {
+        desc: !!params.before,
+        cursorScore: cursor ? String(cursor.createdAt.getTime()) : undefined,
+        cursorId: cursor?.id,
+        limit: limit + 1,
+      }),
+    );
+    const schedules = await Promise.all(
+      rows.map((row) => this.toSchedule(row)),
+    );
+    return buildPaginatedResponse(
+      schedules,
+      limit,
+      !!params.after,
+      !!params.before,
+    );
   }
 
-  pauseWorkflowSchedule(
-    _params: Readonly<WorkflowScheduleIdParams & { paused: boolean }>,
+  async pauseWorkflowSchedule(
+    params: Readonly<WorkflowScheduleIdParams & { paused: boolean }>,
   ): Promise<WorkflowSchedule> {
-    return notImplemented();
+    const schedule = await this.getWorkflowSchedule(params);
+    requireRow(schedule, "change schedule pause state");
+    const wasPaused = schedule.nextRunAt === null;
+    if (wasPaused === params.paused) return schedule;
+    const next = params.paused
+      ? null
+      : nextScheduleOccurrence(schedule, new Date());
+    const row = asRow(
+      await this.call("owSetScheduleNext", {
+        id: params.workflowScheduleId,
+        wasPaused,
+        nextRunAt: toMs(next),
+      }),
+    );
+    requireRow(row, "change schedule pause state");
+    return await this.toSchedule(row);
   }
 
-  deleteWorkflowSchedule(
-    _params: Readonly<WorkflowScheduleIdParams>,
+  async deleteWorkflowSchedule(
+    params: Readonly<WorkflowScheduleIdParams>,
   ): Promise<void> {
-    return notImplemented();
+    await this.call("owDeleteSchedule", { id: params.workflowScheduleId });
   }
 
-  enqueueScheduledRuns(
-    _params: Readonly<EnqueueScheduledRunsParams>,
+  async enqueueScheduledRuns(
+    params: Readonly<EnqueueScheduledRunsParams>,
   ): Promise<number> {
-    return notImplemented();
+    const before = String(params.before.getTime());
+    const due = asRows(
+      await this.call("owDueSchedules", { before, limit: params.limit }),
+    );
+    if (due.length === 0) return 0;
+    // the next occurrence needs the cron parser, so it is computed here; the
+    // script skips any schedule another dispatcher advanced in the meantime
+    const items = due.map((row) => ({
+      id: row["id"],
+      expectNext: row["nextRunAt"],
+      next: toMs(
+        nextScheduleOccurrence(
+          { cron: row["cron"] ?? "", timezone: row["timezone"] ?? "" },
+          params.before,
+        ),
+      ),
+      runId: randomUUID(),
+    }));
+    const count = await this.call("owEnqueueScheduled", {
+      before,
+      namespaceId: this.namespaceId,
+      items,
+    });
+    return Number(count);
   }
 
   // ---- lifecycle ----------------------------------------------------------
@@ -534,8 +722,29 @@ export class BackendCore implements Backend {
   }
 }
 
-function notImplemented(): Promise<never> {
-  return Promise.reject(new Error("not implemented"));
+/** Upper bound on the steps of a run read for a rerun. */
+const MAX_RERUN_STEPS = 100_000;
+
+/**
+ * Sorted-set member of a step attempt, as the Lua step_member builds it.
+ * @param stepIndex - Step index, or null
+ * @param id - Step attempt id
+ * @returns Member that orders by step index, then id
+ */
+function stepMember(stepIndex: number | null, id: string): string {
+  const order = stepIndex === null ? 0 : stepIndex + 1;
+  return `${String(order).padStart(10, "0")}:${id}`;
+}
+
+/**
+ * Drop the payload fields of a step row, for callers that only need its
+ * name, order and status.
+ * @param row - Step attempt hash
+ * @returns The row without output, error and context
+ */
+function stripPayloads(row: Row): Row {
+  const { output: _output, error: _error, context: _context, ...rest } = row;
+  return { ...rest, config: "{}" };
 }
 
 /**

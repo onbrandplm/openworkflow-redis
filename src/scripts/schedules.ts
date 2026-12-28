@@ -1,0 +1,169 @@
+/** Scripts for recurring schedules and reruns. ARGV[1] is a JSON object. */
+export const SCHEDULE_SCRIPTS: Record<string, string> = {
+  // { schedule: { id, namespaceId, workflowName, input?, cron, timezone }, nextRunAt }
+  owUpsertSchedule: String.raw`
+local a = cjson.decode(ARGV[1])
+local now = now_ms()
+local s = a.schedule
+if not uploads_ready(s) then return redis.error_reply(UPLOAD_INCOMPLETE) end
+local key = P .. ':sched:' .. s.id
+local existing = hgetall(key)
+if existing then
+  local changes = {
+    workflowName = s.workflowName,
+    input = s.input or false,
+    cron = s.cron,
+    timezone = s.timezone,
+    updatedAt = ms(now),
+  }
+  -- a new cron or timezone restarts an active schedule; a paused one stays paused
+  if existing.nextRunAt and (existing.cron ~= s.cron or existing.timezone ~= s.timezone) then
+    changes.nextRunAt = a.nextRunAt
+  end
+  apply(key, existing, changes)
+  if existing.nextRunAt then redis.call('ZADD', P .. ':scheds:due', existing.nextRunAt, s.id) end
+  return cjson.encode(existing)
+end
+local created = {}
+s.nextRunAt = a.nextRunAt
+s.createdAt = ms(now)
+s.updatedAt = ms(now)
+apply(key, created, s)
+redis.call('ZADD', P .. ':scheds:all', created.createdAt, s.id)
+redis.call('ZADD', P .. ':scheds:due', created.nextRunAt, s.id)
+return cjson.encode(created)
+`,
+
+  // { id }
+  owGetSchedule: String.raw`
+local a = cjson.decode(ARGV[1])
+local schedule = hgetall(P .. ':sched:' .. a.id)
+if not schedule then return false end
+return cjson.encode(schedule)
+`,
+
+  // { desc, cursorScore?, cursorId?, limit }
+  owListSchedules: String.raw`
+local a = cjson.decode(ARGV[1])
+local ids = list_members(P .. ':scheds:all', a.desc, a.cursorScore, a.cursorId, a.limit, nil)
+local rows = {}
+for _, id in ipairs(ids) do
+  local schedule = hgetall(P .. ':sched:' .. id)
+  if schedule then rows[#rows + 1] = schedule end
+end
+return rows_reply(rows)
+`,
+
+  // Set or clear the next run time, only if the schedule's paused state is
+  // still what the caller saw. { id, wasPaused, nextRunAt? }
+  owSetScheduleNext: String.raw`
+local a = cjson.decode(ARGV[1])
+local now = now_ms()
+local key = P .. ':sched:' .. a.id
+local schedule = hgetall(key)
+if not schedule then return false end
+if (schedule.nextRunAt == nil) == a.wasPaused then
+  apply(key, schedule, { nextRunAt = a.nextRunAt or false, updatedAt = ms(now) })
+  if schedule.nextRunAt then
+    redis.call('ZADD', P .. ':scheds:due', schedule.nextRunAt, a.id)
+  else
+    redis.call('ZREM', P .. ':scheds:due', a.id)
+  end
+end
+return cjson.encode(schedule)
+`,
+
+  // { id }
+  owDeleteSchedule: String.raw`
+local a = cjson.decode(ARGV[1])
+local key = P .. ':sched:' .. a.id
+delete_record(key, hgetall(key))
+redis.call('ZREM', P .. ':scheds:all', a.id)
+redis.call('ZREM', P .. ':scheds:due', a.id)
+return false
+`,
+
+  // { before, limit } -> schedules due at or before "before", soonest first
+  owDueSchedules: String.raw`
+local a = cjson.decode(ARGV[1])
+local ids = redis.call('ZRANGEBYSCORE', P .. ':scheds:due', '-inf', a.before, 'LIMIT', 0, a.limit)
+local rows = {}
+for _, id in ipairs(ids) do
+  local schedule = hgetall(P .. ':sched:' .. id)
+  if schedule then
+    rows[#rows + 1] = { id = id, cron = schedule.cron, timezone = schedule.timezone, nextRunAt = schedule.nextRunAt }
+  else
+    redis.call('ZREM', P .. ':scheds:due', id)
+  end
+end
+return rows_reply(rows)
+`,
+
+  // Enqueue one run per due schedule and advance it, skipping schedules
+  // another dispatcher already advanced.
+  // { before, namespaceId, items: [{ id, expectNext, next, runId }] } -> count
+  owEnqueueScheduled: String.raw`
+local a = cjson.decode(ARGV[1])
+local now = now_ms()
+local count = 0
+for _, item in ipairs(a.items) do
+  local key = P .. ':sched:' .. item.id
+  local schedule = hgetall(key)
+  if schedule and schedule.nextRunAt == item.expectNext then
+    redis.call('HSET', key, 'nextRunAt', item.next, 'updatedAt', a.before)
+    redis.call('ZADD', P .. ':scheds:due', item.next, item.id)
+    local run = {
+      id = item.runId,
+      namespaceId = a.namespaceId,
+      workflowName = schedule.workflowName,
+      config = '{}',
+      workflowScheduleId = item.id,
+      availableAt = a.before,
+    }
+    insert_run(run, now, false, 0, 0)
+    -- the input may be chunked: copy it as stored
+    if schedule.input then
+      redis.call('HSET', rkey(item.runId), 'input', schedule.input)
+      if is_chunked(schedule.input) then
+        redis.call('COPY', key .. ':chunk:input', rkey(item.runId) .. ':chunk:input')
+      end
+    end
+    count = count + 1
+  end
+end
+return cjson.encode(count)
+`,
+
+  // Insert a rerun and copy the source's completed steps before stepIndex.
+  // { run: fields, sourceId, stepIndex?, newIds: [...] }
+  owRerun: String.raw`
+local a = cjson.decode(ARGV[1])
+local now = now_ms()
+if not uploads_ready(a.run) then return redis.error_reply(UPLOAD_INCOMPLETE) end
+local run = insert_run(a.run, now, false, 0, 0)
+if a.stepIndex then
+  local next_id = 1
+  for _, member in ipairs(redis.call('ZRANGE', P .. ':steps:' .. a.sourceId, 0, -1)) do
+    local step = get_step(string.sub(member, 12))
+    if step and (step.status == 'completed' or step.status == 'succeeded')
+      and step.stepIndex and tonumber(step.stepIndex) < a.stepIndex and a.newIds[next_id] then
+      local source_key = skey(step.id)
+      local new_id = a.newIds[next_id]
+      next_id = next_id + 1
+      local copy = {}
+      for field, v in pairs(step) do copy[#copy + 1] = field; copy[#copy + 1] = v end
+      redis.call('HSET', skey(new_id), unpack(copy))
+      redis.call('HSET', skey(new_id), 'id', new_id, 'workflowRunId', run.id)
+      for field, v in pairs(step) do
+        if is_chunked(v) then
+          redis.call('COPY', source_key .. ':chunk:' .. field, skey(new_id) .. ':chunk:' .. field)
+        end
+      end
+      step.id = new_id
+      redis.call('ZADD', P .. ':steps:' .. run.id, step.createdAt, step_member(step))
+    end
+  end
+end
+return cjson.encode(run)
+`,
+};
