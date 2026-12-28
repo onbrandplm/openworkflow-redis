@@ -32,6 +32,9 @@ export interface ClaimWait {
 /** Shortest wait between two claims of one waiting slot. */
 const MIN_WAIT_MS = 5;
 
+/** Longest a claim waits for the wake-up subscription to come up. */
+const READY_TIMEOUT_MS = 500;
+
 type ClaimMany = (requests: Array<ClaimRequest>) => Promise<ClaimManyResult>;
 
 interface Pending {
@@ -96,32 +99,46 @@ export class ClaimBatcher {
       const started = performance.now();
       let runs: Array<WorkflowRun> = [];
       for (;;) {
+        if (this.stopped) break;
         const remaining = waitMs - (performance.now() - started);
-        // listen before claiming, so a wake-up between the claim and the
-        // wait is not missed
+        // Listen before claiming, so a wake-up between the claim and the
+        // wait is not missed. A subscription that is not up yet gets only a
+        // moment: due work must not wait on it.
         const waitForWake =
-          this.wait && remaining > 0 && !this.stopped
-            ? await this.wait.listen(remaining)
+          this.wait && remaining > 0
+            ? await this.wait.listen(Math.min(remaining, READY_TIMEOUT_MS))
             : null;
+        // stopped while subscribing: do not lease a run nobody will execute
+        if (this.stopped) break;
         const claimed = await this.claimMany(requests);
         runs = claimed.runs;
         if (runs.length > 0 || !waitForWake || this.stopped) break;
+        // subscribing and claiming took time out of the budget
+        const left = waitMs - (performance.now() - started);
+        if (left <= 0) break;
         // Wake for a change in the queue, or when the next delayed run,
         // lease or deadline is due. A lease taken by another worker during
         // this wait cannot expire sooner than one lease duration from now.
         const untilDue =
           claimed.nextAvailableAt === null
-            ? remaining
+            ? left
             : claimed.nextAvailableAt - claimed.now;
         await waitForWake(
-          Math.max(MIN_WAIT_MS, Math.min(remaining, untilDue, leaseMs)),
+          Math.max(MIN_WAIT_MS, Math.min(left, untilDue, leaseMs)),
         );
-        // stopping does not claim again
-        if (this.stopped) break;
       }
-      const byWorker = new Map(runs.map((run) => [run.workerId, run]));
+      // each claimed run goes to exactly one request, also when two requests
+      // share a worker id
+      const byWorker = new Map<string | null, Array<WorkflowRun>>();
+      for (const run of runs) {
+        const claimedBy = byWorker.get(run.workerId) ?? [];
+        claimedBy.push(run);
+        byWorker.set(run.workerId, claimedBy);
+      }
       for (const pending of group) {
-        pending.resolve(byWorker.get(pending.request.workerId) ?? null);
+        pending.resolve(
+          byWorker.get(pending.request.workerId)?.shift() ?? null,
+        );
       }
     } catch (error) {
       for (const pending of group) pending.reject(error);

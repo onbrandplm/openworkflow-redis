@@ -11,6 +11,16 @@ export const REPLAY_MARKER = "@replay";
 const PART_PREFIX = "~";
 const TRUNCATED_SUFFIX = "… [truncated]";
 
+/** Longest error name kept when an error has to be truncated. */
+const MAX_ERROR_NAME_LENGTH = 64;
+
+function clip(text: string, length: number): string {
+  const characters = [...text];
+  return characters.length <= length
+    ? text
+    : `${characters.slice(0, length).join("")}…`;
+}
+
 /** Thrown when a payload is over `maxPayloadBytes` and the policy rejects it. */
 export class PayloadTooLargeError extends Error {
   override readonly name = "PayloadTooLargeError";
@@ -47,24 +57,26 @@ export function byteLength(value: string): number {
 }
 
 /**
- * Split a string into parts of at most `maxBytes` bytes each, prefix
- * included, without cutting a character.
+ * Split a string into parts, without cutting a character. A part, prefix
+ * included, takes at most `maxBytes` bytes as a JSON string, which is how the
+ * REST transport sends it: quotes, backslashes and control characters count
+ * with their escapes.
  * @param text - String to split
  * @param maxBytes - Largest part, in bytes
  * @returns Parts, each starting with the part prefix
  * @throws {RangeError} When `maxBytes` cannot hold the prefix and one character
  */
 export function splitIntoParts(text: string, maxBytes: number): Array<string> {
-  // the prefix (1 byte) plus the longest UTF-8 character (4 bytes)
-  if (maxBytes < 5) {
-    throw new RangeError("maxPayloadBytes must be at least 5 to chunk");
+  // two quotes, the prefix (1 byte) and the longest escaped character (6)
+  if (maxBytes < 9) {
+    throw new RangeError("maxPayloadBytes must be at least 9 to chunk");
   }
-  const budget = maxBytes - byteLength(PART_PREFIX);
+  const budget = maxBytes - byteLength(JSON.stringify(PART_PREFIX));
   const parts: Array<string> = [];
   let current = "";
   let currentBytes = 0;
   for (const character of text) {
-    const size = byteLength(character);
+    const size = byteLength(JSON.stringify(character)) - 2;
     if (currentBytes + size > budget) {
       parts.push(PART_PREFIX + current);
       current = "";
@@ -156,12 +168,19 @@ export function encodeError(
 
   // extra fields (cause, details) can be over the limit on their own
   const { name, message: original } = error;
-  const core =
-    name === undefined ? { message: original } : { name, message: original };
-  const minimal = JSON.stringify(core);
+  const minimal = JSON.stringify(
+    name === undefined ? { message: original } : { name, message: original },
+  );
   if (byteLength(minimal) <= maxPayloadBytes) return minimal;
 
-  const empty = JSON.stringify({ ...core, message: TRUNCATED_SUFFIX });
+  // keep a shortened name if there is room for it, otherwise only a message
+  let core: { name?: string } =
+    name === undefined ? {} : { name: clip(name, MAX_ERROR_NAME_LENGTH) };
+  let empty = JSON.stringify({ ...core, message: TRUNCATED_SUFFIX });
+  if (byteLength(empty) > maxPayloadBytes) {
+    core = {};
+    empty = JSON.stringify({ message: TRUNCATED_SUFFIX });
+  }
   // every character can take up to 6 bytes once JSON-escaped (\uXXXX)
   let budget = Math.max(0, maxPayloadBytes - byteLength(empty));
   let message = "";

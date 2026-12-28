@@ -79,9 +79,10 @@ console.log(
 );
 
 // ---- throughput -----------------------------------------------------------
+// count from before the runs are created, so creation is part of the cost
+const callsBefore = await scriptCalls();
 for (let index = 0; index < runs; index++) await workflow.run({ n: index });
 const worker = client.newWorker({ concurrency });
-const callsBefore = await scriptCalls();
 const started = performance.now();
 await worker.start();
 for (;;) {

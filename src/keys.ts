@@ -31,9 +31,14 @@ export interface Keys {
  * @param prefix - Key prefix
  * @param namespaceId - Namespace
  * @returns Key builders
- * @throws {RangeError} When the prefix or namespace contains a brace
+ * @throws {RangeError} When the prefix or namespace contains a brace, or the
+ * prefix a colon
  */
 export function keys(prefix: string, namespaceId: string): Keys {
+  // "a:b" + "c" and "a" + "b:c" would otherwise share every key
+  if (prefix.includes(":")) {
+    throw new RangeError("keyPrefix must not contain ':'");
+  }
   if (/[{}]/.test(prefix) || /[{}]/.test(namespaceId)) {
     throw new RangeError(
       "keyPrefix and namespaceId must not contain '{' or '}'",

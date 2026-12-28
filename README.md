@@ -9,7 +9,8 @@ SQLite, over either of two transports:
   connections (Upstash included). Designed for Redis Cluster, but not tested
   against one.
 - `openworkflow-redis/upstash`: the Upstash REST API, for starting runs,
-  sending signals and reading results from edge and serverless code.
+  sending signals and reading results from serverless code and other places
+  that cannot hold a TCP connection.
 
 Both use the same keys and scripts, so they can share one database.
 
@@ -61,7 +62,7 @@ await worker.stop();
 await redis.quit(); // the backend never closes your client
 ```
 
-From edge or serverless code, against the same database:
+From serverless code, against the same database:
 
 ```ts
 import { Redis } from "@upstash/redis";
@@ -73,25 +74,31 @@ const greet = defineWorkflowSpec<{ name: string }, string>({ name: "greet" });
 
 const backend = new BackendUpstash({ redis: Redis.fromEnv() });
 const ow = new OpenWorkflow({ backend });
-const handle = await ow.runWorkflow(greet, { name: "edge" });
+const handle = await ow.runWorkflow(greet, { name: "serverless" });
 ```
 
 ## Choosing a transport
 
-|                                         | `openworkflow-redis/ioredis` | `openworkflow-redis/upstash`                    |
-| --------------------------------------- | ---------------------------- | ----------------------------------------------- |
-| Connection                              | TCP, persistent              | HTTPS request per call                          |
-| Runs in Cloudflare Workers, Vercel Edge | No                           | Yes                                             |
-| Works with                              | Any Redis 6.2+               | Upstash                                         |
-| Latency per call                        | Lowest                       | One HTTPS round trip                            |
-| `claimWaitMs` (wait instead of poll)    | Yes                          | No                                              |
-| Eviction policy check on first use      | Yes                          | No                                              |
-| Intended for                            | Workers                      | Clients: start runs, send signals, read results |
+|                                      | `openworkflow-redis/ioredis` | `openworkflow-redis/upstash`                    |
+| ------------------------------------ | ---------------------------- | ----------------------------------------------- |
+| Connection                           | TCP, persistent              | HTTPS request per call                          |
+| Needs a TCP connection               | Yes                          | No                                              |
+| Works with                           | Any Redis 6.2+               | Upstash                                         |
+| Latency per call                     | Lowest                       | One HTTPS round trip                            |
+| `claimWaitMs` (wait instead of poll) | Yes                          | No                                              |
+| Eviction policy check on first use   | Yes                          | No                                              |
+| Intended for                         | Workers                      | Clients: start runs, send signals, read results |
 
 On Upstash, the recommended setup is workers on `ioredis` (Upstash accepts TCP)
-and edge or serverless callers on the REST transport, sharing one database. A
-worker can run on the REST transport, but it is slower, cannot wait for work,
-and every poll is a billed request.
+and serverless callers on the REST transport, sharing one database. A worker
+can run on the REST transport, but it is slower, cannot wait for work, and
+every poll is a billed request.
+
+Both entry points, like OpenWorkflow's own client, use Node APIs
+(`node:crypto`, `Buffer`). They run on Node, on serverless functions with a
+Node runtime, and on runtimes with Node compatibility such as Cloudflare
+Workers with `nodejs_compat`. They do not load on runtimes without those
+APIs, such as Vercel's Edge runtime. Only Node was tested.
 
 The REST transport is tested against a local REST proxy
 ([serverless-redis-http](https://github.com/hiett/serverless-redis-http)) in
@@ -107,7 +114,7 @@ Both transports take:
 | ------------------ | ----------- | ----------------------------------------------------------------------- |
 | `redis`            | required    | Your `ioredis` or `@upstash/redis` client. The backend never closes it. |
 | `namespaceId`      | `"default"` | Separates independent sets of runs in one database.                     |
-| `keyPrefix`        | `"ow"`      | First part of every key.                                                |
+| `keyPrefix`        | `"ow"`      | First part of every key. Must not contain `:`, `{` or `}`.              |
 | `maxPayloadBytes`  | `1048576`   | Largest payload stored in one piece. See below.                         |
 | `oversizedPayload` | `"error"`   | What to do with a larger payload: `"error"`, `"chunk"` or `"replay"`.   |
 | `removeOnComplete` | `false`     | Which completed runs to keep. See Retention.                            |
@@ -129,7 +136,9 @@ Most Redis hosts limit the size of a value or of a whole request. A payload
 here is one JSON value: a run's `input`, `output`, `context` or `config`; a
 step's `output`, `config` or `context`; signal `data`; a schedule's `input`.
 Its size is the UTF-8 byte length of its JSON encoding, checked before anything
-is written. Set `maxPayloadBytes` at or below your host's limit.
+is written. Set `maxPayloadBytes` below your host's limit, leaving about
+1 KiB for the rest of the request (command, key names, small fields). It must
+be an integer of at least 64.
 
 ### `oversizedPayload: "error"` (default)
 
@@ -153,8 +162,9 @@ payloads, each under the limit, can still be larger than the limit.
 
 ### `oversizedPayload: "chunk"`
 
-The payload is split into parts of at most `maxPayloadBytes`, uploaded one
-request per part, then attached to its record atomically. Reads fetch one part
+The payload is split into parts of at most `maxPayloadBytes`, measured as the
+JSON string the REST transport sends (so escaped quotes and backslashes count),
+uploaded one request per part, then attached to its record atomically. Reads fetch one part
 per request and reassemble. In this mode no single write request carries more
 than `maxPayloadBytes` of payload, also when several smaller payloads belong to
 one record. The cost is one extra round trip per part, on writes and on reads.
@@ -164,7 +174,9 @@ expire after an hour.
 
 ### `oversizedPayload: "replay"`
 
-Applies to **step outputs only**; every other payload behaves as `"error"`.
+Applies to **the output of function steps (`step.run`) only**. Every other
+payload behaves as `"error"`, including the result of a signal wait or a child
+workflow, which cannot be recomputed.
 
 > [!CAUTION]
 > The step's output is not stored, so **the step function runs again every time
@@ -256,7 +268,7 @@ seconds (ioredis):
 | Setting             | Calls to Redis |
 | ------------------- | -------------- |
 | `claimWaitMs: 0`    | 22 (2.2/s)     |
-| `claimWaitMs: 5000` | 14 (1.4/s)     |
+| `claimWaitMs: 5000` | 12 (1.2/s)     |
 
 The same idle worker at concurrency 100 made 23 calls in 10 seconds, so the
 count does not grow with concurrency. The calls that remain with `claimWaitMs`
@@ -267,14 +279,15 @@ change.
 
 `npm run bench` runs one-step workflows through a real worker. On an Apple M6
 laptop, Redis 7.4 in Docker Desktop with `appendonly yes`, one worker process.
-"Calls per run" counts every script call the server saw, including the
-benchmark's own progress checks, so it is an upper bound:
+"Calls per run" is every script call the server saw for this workload, from
+creating a run to completing it, including the benchmark's own progress
+checks. Retries, extra steps and chunked payloads add calls:
 
 | Transport                  | Concurrency | Time per run, claim to completion (p50 / p95) | Throughput  | Calls per run |
 | -------------------------- | ----------- | --------------------------------------------- | ----------- | ------------- |
-| ioredis                    | 10          | 8 ms / 11 ms                                  | 129 runs/s  | 4.5           |
-| ioredis                    | 100         | 24 ms / 32 ms                                 | 1287 runs/s | 4.0           |
-| Upstash REST (local proxy) | 10          | 22 ms / 27 ms                                 | 120 runs/s  | 4.5           |
+| ioredis                    | 10          | 8 ms / 12 ms                                  | 127 runs/s  | 5.5           |
+| ioredis                    | 100         | 24 ms / 32 ms                                 | 1236 runs/s | 5.0           |
+| Upstash REST (local proxy) | 10          | 19 ms / 26 ms                                 | 119 runs/s  | 5.5           |
 
 Throughput at a given concurrency is set mostly by the worker's poll loop, not
 by Redis: a worker with no free slot waits for its next poll. The REST numbers

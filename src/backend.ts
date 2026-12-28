@@ -60,6 +60,7 @@ import {
   encodeError,
   encodePayload,
   joinParts,
+  PayloadTooLargeError,
   REPLAY_MARKER,
   splitIntoParts,
 } from "./payload.js";
@@ -103,6 +104,9 @@ type FieldValue = string | { upload: string; count: number } | undefined;
 const STAGE_TTL_SECONDS = 3600;
 
 const DEFAULT_MAX_PAYLOAD_BYTES = 1_048_576;
+
+/** Room for a truncated error and for one chunk part. */
+const MIN_MAX_PAYLOAD_BYTES = 64;
 
 /** Hash fields that hold a payload, and so can hold a chunk or replay marker. */
 const PAYLOAD_FIELDS: ReadonlySet<string> = new Set([
@@ -163,6 +167,14 @@ export class BackendCore implements Backend {
         : undefined,
     );
     this.maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
+    if (
+      !Number.isInteger(this.maxPayloadBytes) ||
+      this.maxPayloadBytes < MIN_MAX_PAYLOAD_BYTES
+    ) {
+      throw new RangeError(
+        `maxPayloadBytes must be an integer of at least ${String(MIN_MAX_PAYLOAD_BYTES)}`,
+      );
+    }
     this.oversizedPayload = options.oversizedPayload ?? "error";
   }
 
@@ -456,6 +468,8 @@ export class BackendCore implements Backend {
               runId: request.workflowRunId,
               desc: false,
               limit: MAX_RERUN_STEPS,
+              // names, indexes and statuses only: payloads are not needed
+              slim: true,
             }),
           ).map((row) => rowToStepAttempt(stripPayloads(row)));
     const { params, stepIndex } = prepareWorkflowRerun(source, request, steps);
@@ -750,11 +764,23 @@ export class BackendCore implements Backend {
         replay: replay || undefined,
       }),
     );
+    if (row?.["refused"] === "replay") {
+      // only function steps can be replayed; a signal, sleep or child
+      // workflow result cannot be recomputed
+      throw new PayloadTooLargeError(
+        "output",
+        byteLength(JSON.stringify(params.output)),
+        this.maxPayloadBytes,
+      );
+    }
     requireRow(row, "mark step attempt completed");
     const step = await this.toStep(row);
-    // the output was not stored, but this execution still gets it; the step
-    // runs again when the workflow is next resumed
-    return replay ? { ...step, output: params.output } : step;
+    // The output was not stored, but this execution still gets it; the step
+    // runs again when the workflow is next resumed. An attempt that was
+    // already completed keeps the output stored for it.
+    return row["output"] === REPLAY_MARKER
+      ? { ...step, output: params.output }
+      : step;
   }
 
   async failStepAttempt(

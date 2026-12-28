@@ -5,20 +5,24 @@ export const LEASE_SCRIPTS: Record<string, string> = {
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
 
--- fail runs whose deadline has passed
+local function fail_expired(id, run)
+  update_run(id, run, {
+    status = 'failed',
+    error = '{"message":"Workflow run deadline exceeded"}',
+    workerId = false,
+    availableAt = false,
+    finishedAt = ms(now),
+  }, now)
+end
+
+-- fail runs whose deadline has passed, a bounded number per claim
 for _ = 1, 10 do
   local expired = redis.call('ZRANGEBYSCORE', P .. ':runs:deadline', '-inf', now, 'LIMIT', 0, 100)
   if #expired == 0 then break end
   for _, id in ipairs(expired) do
     local run = get_run(id)
     if run and ACTIVE[run.status] then
-      update_run(id, run, {
-        status = 'failed',
-        error = '{"message":"Workflow run deadline exceeded"}',
-        workerId = false,
-        availableAt = false,
-        finishedAt = ms(now),
-      }, now)
+      fail_expired(id, run)
     else
       redis.call('ZREM', P .. ':runs:deadline', id)
     end
@@ -37,6 +41,10 @@ local function next_claimable()
         local run = get_run(id)
         if not run or not ACTIVE[run.status] then
           redis.call('ZREM', queue, id)
+          stale = true
+        elseif run.deadlineAt and tonumber(run.deadlineAt) <= now then
+          -- past its deadline and beyond what the sweep above got to
+          fail_expired(id, run)
           stale = true
         elseif not best_run or tonumber(run.createdAt) < tonumber(best_run.createdAt) then
           best, best_run = id, run

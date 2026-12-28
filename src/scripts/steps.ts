@@ -37,7 +37,15 @@ local members = list_members(P .. ':steps:' .. a.runId, a.desc, a.cursorScore, a
 local rows = {}
 for _, member in ipairs(members) do
   local step = get_step(string.sub(member, 12))
-  if step then rows[#rows + 1] = step end
+  if step then
+    if a.slim then
+      step.output = nil
+      step.error = nil
+      step.context = nil
+      step.config = nil
+    end
+    rows[#rows + 1] = step
+  end
 end
 return rows_reply(rows)
 `,
@@ -66,6 +74,10 @@ if not step or step.workflowRunId ~= a.runId then return false end
 if step.status ~= 'running' and step.status ~= 'completed' then return false end
 if not run_owned(get_run(a.runId), a.workerId) then return false end
 if not uploads_ready({ a.output }) then return redis.error_reply(UPLOAD_INCOMPLETE) end
+if a.replay and step.status == 'running' and step.kind ~= 'function' then
+  -- only a function step can be run again to recompute its output
+  return cjson.encode({ refused = 'replay' })
+end
 local changes = { status = 'completed', error = false }
 if step.status == 'running' then
   changes.output = a.output or false

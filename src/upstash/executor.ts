@@ -33,12 +33,17 @@ export class UpstashExecutor implements RedisExecutor {
     let reply: unknown;
     try {
       reply = await this.redis.evalsha(sha, keys, textArgs);
-    } catch (error) {
+    } catch {
       // The script may not be cached on the server (first use, restart,
       // SCRIPT FLUSH). Servers word that error differently, so ask instead
-      // of matching the message, and send the source once.
-      if (await this.isCached(sha)) throw error;
-      reply = await this.redis.eval(script.lua, keys, textArgs);
+      // of matching the message. If it is missing, send the source. If it is
+      // there, either another call loaded it in the meantime or the script
+      // itself failed: run it once more and let that outcome stand. Scripts
+      // check everything before their first write, so a failing one fails
+      // the same way again without changing anything.
+      reply = (await this.isCached(sha))
+        ? await this.redis.evalsha(sha, keys, textArgs)
+        : await this.redis.eval(script.lua, keys, textArgs);
     }
     // the client deserializes replies unless told not to; accept both
     return typeof reply === "string"

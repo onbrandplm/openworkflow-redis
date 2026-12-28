@@ -155,10 +155,11 @@ difference.
   is the only one that bounds a whole request. See
   [Upstash's documentation](https://upstash.com/docs/redis) and
   [pricing](https://upstash.com/pricing) for current figures.
-- **Per-command billing.** Every script call is billed. A one-step run costs
-  at most 4.5 calls (the measurement includes the benchmark's own progress
-  checks). An idle worker measured here made 2.2 calls a second, about
-  190,000 a day, and 1.4 a second (about 121,000 a day) with `claimWaitMs`.
+- **Per-command billing.** Every script call is billed. A one-step run
+  measured here cost 5.5 calls from creation to completion; retries, more
+  steps and chunked payloads add to that. An idle worker made 2.2 calls a
+  second, about 190,000 a day, and 1.2 a second (about 104,000 a day) with
+  `claimWaitMs`.
   These are per worker process.
 - **REST latency.** Each call over REST is an HTTPS round trip. A run makes
   several in sequence, so latency to the database multiplies.
@@ -182,10 +183,10 @@ everysec`, `noeviction`), one worker process, one-step workflows:
 
 | Transport                  | Runs | Concurrency | Time per run, claim to completion (p50 / p95) | Throughput  | Calls per run |
 | -------------------------- | ---- | ----------- | --------------------------------------------- | ----------- | ------------- |
-| ioredis                    | 1000 | 10          | 8 ms / 11 ms                                  | 129 runs/s  | 4.5           |
-| ioredis, `claimWaitMs` 5 s | 1000 | 10          | 8 ms / 10 ms                                  | 129 runs/s  | 4.5           |
-| ioredis                    | 1000 | 100         | 24 ms / 32 ms                                 | 1287 runs/s | 4.0           |
-| Upstash REST (local proxy) | 300  | 10          | 22 ms / 27 ms                                 | 120 runs/s  | 4.5           |
+| ioredis                    | 1000 | 10          | 8 ms / 12 ms                                  | 127 runs/s  | 5.5           |
+| ioredis, `claimWaitMs` 5 s | 1000 | 10          | 7 ms / 11 ms                                  | 129 runs/s  | 5.5           |
+| ioredis                    | 1000 | 100         | 24 ms / 32 ms                                 | 1236 runs/s | 5.0           |
+| Upstash REST (local proxy) | 300  | 10          | 19 ms / 26 ms                                 | 119 runs/s  | 5.5           |
 
 What these numbers do not show:
 

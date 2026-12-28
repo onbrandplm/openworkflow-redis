@@ -10,16 +10,15 @@ export class IoredisExecutor implements RedisExecutor {
   private readonly redis: Redis | Cluster;
   /** Connection for wake-up messages; opened on first use, owned by this executor. */
   private subscriber: Redis | Cluster | null = null;
-  private readonly subscriptions = new Map<string, Promise<unknown>>();
+  private readonly subscriptions = new Map<string, Promise<boolean>>();
   /** Messages heard per channel. */
   private readonly heard = new Map<string, number>();
   private readonly waiters = new Map<string, Set<() => void>>();
   private closed = false;
-  private markClosing: (ready: false) => void = ignore;
-  /** Resolves (to false) when the executor closes. */
-  private readonly closing = new Promise<false>((resolve) => {
-    this.markClosing = resolve;
-  });
+  /** Channels whose subscription is confirmed. */
+  private readonly ready = new Set<string>();
+  /** Listens still waiting for a subscription, to release on close. */
+  private readonly onClose = new Set<() => void>();
 
   constructor(redis: Redis | Cluster) {
     this.redis = redis;
@@ -74,27 +73,43 @@ export class IoredisExecutor implements RedisExecutor {
       // listener ioredis prints each one
       this.subscriber.on("error", ignore);
     }
-    let subscribed = this.subscriptions.get(channel);
-    if (!subscribed) {
-      subscribed = this.subscriber.subscribe(this.keyPrefix + channel).then(
-        () => true,
-        () => {
-          this.subscriptions.delete(channel);
-          return false;
-        },
-      );
-      this.subscriptions.set(channel, subscribed);
+    // once a subscription is confirmed there is nothing to wait for, and no
+    // timer or listener is created per claim
+    if (!this.ready.has(channel)) {
+      let subscribed = this.subscriptions.get(channel);
+      if (!subscribed) {
+        subscribed = this.subscriber.subscribe(this.keyPrefix + channel).then(
+          () => {
+            if (!this.closed) this.ready.add(channel);
+            return true;
+          },
+          () => {
+            this.subscriptions.delete(channel);
+            return false;
+          },
+        );
+        this.subscriptions.set(channel, subscribed);
+      }
+      // never hold a claim on a connection that is not ready: without a
+      // subscription the caller simply polls
+      const pending = subscribed;
+      const isReady = await new Promise<boolean>((resolve) => {
+        const finish = (value: boolean): void => {
+          clearTimeout(timer);
+          this.onClose.delete(closed);
+          resolve(value);
+        };
+        const closed = (): void => {
+          finish(false);
+        };
+        const timer = setTimeout(finish, readyTimeoutMs, false);
+        timer.unref();
+        this.onClose.add(closed);
+        void pending.then(finish);
+      });
+      if (!isReady) return null;
     }
-    // never hold a claim on a connection that is not ready: without a
-    // subscription the caller simply polls
-    const ready = await Promise.race([
-      subscribed,
-      this.closing,
-      new Promise<false>((resolve) => {
-        setTimeout(resolve, readyTimeoutMs, false).unref();
-      }),
-    ]);
-    if (!ready || this.closed) return null;
+    if (this.closed) return null;
 
     const heardBefore = this.heard.get(channel) ?? 0;
     return (timeoutMs) =>
@@ -121,7 +136,8 @@ export class IoredisExecutor implements RedisExecutor {
 
   async close(): Promise<void> {
     this.closed = true;
-    this.markClosing(false);
+    for (const closed of this.onClose) closed();
+    this.ready.clear();
     for (const channel of this.waiters.keys()) this.release(channel);
     const subscriber = this.subscriber;
     this.subscriber = null;
