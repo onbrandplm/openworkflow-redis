@@ -29,7 +29,7 @@
     }
   },
   "scripts": {
-    "bench": "node bench/bench.ts",
+    "bench": "npm run build && node bench/bench.ts",
     "build": "npm run clean && tsc -p tsconfig.build.json",
     "ci": "npm run format && npm run lint && npm run typecheck && npm run build && npm test",
     "clean": "rm -rf dist",
