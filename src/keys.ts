@@ -1,0 +1,69 @@
+/** Key names of one namespace. Every key shares the hash tag `{prefix:namespace}`. */
+export interface Keys {
+  /** The hash tag itself; scripts build their keys from it. */
+  readonly p: string;
+  run(id: string): string;
+  runChunk(id: string, field: string): string;
+  readonly runsAll: string;
+  runsStatus(status: string): string;
+  runsWorkflow(workflowName: string): string;
+  readonly claimPending: string;
+  readonly claimRunning: string;
+  readonly runsDeadline: string;
+  runsDone(kind: "completed" | "failed"): string;
+  runChildren(id: string): string;
+  idem(workflowName: string, key: string): string;
+  step(id: string): string;
+  stepChunk(id: string, field: string): string;
+  steps(runId: string): string;
+  sched(id: string): string;
+  readonly schedsAll: string;
+  readonly schedsDue: string;
+  signalDelivery(stepAttemptId: string): string;
+  signalDeliveryChunk(stepAttemptId: string): string;
+  stage(uploadId: string): string;
+  readonly wake: string;
+}
+
+/**
+ * Build the key names of a namespace. The Lua library in `scripts/lib.ts`
+ * builds the same names from `p`; keep the two in step.
+ * @param prefix - Key prefix
+ * @param namespaceId - Namespace
+ * @returns Key builders
+ * @throws {RangeError} When the prefix or namespace contains a brace
+ */
+export function keys(prefix: string, namespaceId: string): Keys {
+  if (/[{}]/.test(prefix) || /[{}]/.test(namespaceId)) {
+    throw new RangeError(
+      "keyPrefix and namespaceId must not contain '{' or '}'",
+    );
+  }
+  const p = `{${prefix}:${namespaceId}}`;
+  return {
+    p,
+    run: (id) => `${p}:run:${id}`,
+    runChunk: (id, field) => `${p}:run:${id}:chunk:${field}`,
+    runsAll: `${p}:runs:all`,
+    runsStatus: (status) => `${p}:runs:status:${status}`,
+    runsWorkflow: (workflowName) => `${p}:runs:wf:${workflowName}`,
+    claimPending: `${p}:claim:pending`,
+    claimRunning: `${p}:claim:running`,
+    runsDeadline: `${p}:runs:deadline`,
+    runsDone: (kind) => `${p}:runs:done:${kind}`,
+    runChildren: (id) => `${p}:run:${id}:children`,
+    idem: (workflowName, key) =>
+      `${p}:idem:${String(workflowName.length)}:${workflowName}:${key}`,
+    step: (id) => `${p}:step:${id}`,
+    stepChunk: (id, field) => `${p}:step:${id}:chunk:${field}`,
+    steps: (runId) => `${p}:steps:${runId}`,
+    sched: (id) => `${p}:sched:${id}`,
+    schedsAll: `${p}:scheds:all`,
+    schedsDue: `${p}:scheds:due`,
+    signalDelivery: (stepAttemptId) => `${p}:sigdel:${stepAttemptId}`,
+    signalDeliveryChunk: (stepAttemptId) =>
+      `${p}:sigdel:${stepAttemptId}:chunk:data`,
+    stage: (uploadId) => `${p}:stage:${uploadId}`,
+    wake: `${p}:wake`,
+  };
+}
