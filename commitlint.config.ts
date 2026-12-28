@@ -9,6 +9,8 @@ const config: UserConfig = {
     // long URLs and co-author trailers are fine
     "body-max-line-length": [0],
     "footer-max-line-length": [0],
+    // summaries often start with a proper noun (Redis, Upstash)
+    "subject-case": [0],
   },
 };
 
