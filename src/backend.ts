@@ -147,7 +147,10 @@ export class BackendCore implements Backend {
     this.claims = new ClaimBatcher(
       (requests) => this.claimMany(requests),
       listen && claimWaitMs > 0
-        ? { waitMs: claimWaitMs, listen: () => listen(this.keys.wake) }
+        ? {
+            waitMs: claimWaitMs,
+            listen: (readyTimeoutMs) => listen(this.keys.wake, readyTimeoutMs),
+          }
         : undefined,
     );
     this.maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;

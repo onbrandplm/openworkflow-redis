@@ -20,11 +20,12 @@ export interface RedisExecutor {
   /**
    * Start listening on `channel`. Resolves, once subscribed, to a wait
    * function: it resolves when a message has arrived since this call, when
-   * `timeoutMs` passes, or when the executor closes. Listening before the
+   * its timeout passes, or when the executor closes. Listening before the
    * check that precedes the wait means a message in between is not missed.
-   * Absent when the transport cannot wait.
+   * If the subscription is not up within `readyTimeoutMs`, the wait function
+   * returned does not wait at all. Absent when the transport cannot wait.
    */
-  listenForWake?(channel: string): Promise<WakeWait>;
+  listenForWake?(channel: string, readyTimeoutMs: number): Promise<WakeWait>;
   /** Release anything the executor opened itself; never the caller's client. */
   close(): Promise<void>;
 }

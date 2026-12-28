@@ -49,7 +49,10 @@ export class IoredisExecutor implements RedisExecutor {
     );
   }
 
-  async listenForWake(channel: string): Promise<WakeWait> {
+  async listenForWake(
+    channel: string,
+    readyTimeoutMs: number,
+  ): Promise<WakeWait> {
     if (this.closed) return noWait;
     if (!this.subscriber) {
       this.subscriber = this.redis.duplicate();
@@ -78,7 +81,7 @@ export class IoredisExecutor implements RedisExecutor {
       subscribed,
       this.closing,
       new Promise<false>((resolve) => {
-        setTimeout(resolve, SUBSCRIBE_TIMEOUT_MS, false).unref();
+        setTimeout(resolve, readyTimeoutMs, false).unref();
       }),
     ]);
     if (!ready || this.closed) return noWait;
@@ -118,9 +121,6 @@ export class IoredisExecutor implements RedisExecutor {
     subscriber?.disconnect();
   }
 }
-
-/** How long to wait for the wake-up subscription before polling instead. */
-const SUBSCRIBE_TIMEOUT_MS = 1000;
 
 const noWait: WakeWait = () => Promise.resolve();
 

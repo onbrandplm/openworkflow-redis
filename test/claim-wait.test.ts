@@ -146,7 +146,8 @@ describe("claimWaitMs", () => {
         return await inner.run(name, keys, args);
       },
       batch: (commands) => inner.batch(commands),
-      listenForWake: (channel) => inner.listenForWake(channel),
+      listenForWake: (channel, readyTimeoutMs) =>
+        inner.listenForWake(channel, readyTimeoutMs),
       close: () => inner.close(),
     };
     const namespaceId = randomUUID();

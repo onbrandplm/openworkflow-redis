@@ -20,8 +20,13 @@ export interface ClaimManyResult {
 export interface ClaimWait {
   /** Longest wait, in milliseconds. */
   waitMs: number;
-  /** Start listening for wake-ups; see `RedisExecutor.listenForWake`. */
-  listen: () => Promise<(timeoutMs: number) => Promise<void>>;
+  /**
+   * Start listening for wake-ups; see `RedisExecutor.listenForWake`.
+   * `readyTimeoutMs` bounds how long to wait for the subscription itself.
+   */
+  listen: (
+    readyTimeoutMs: number,
+  ) => Promise<(timeoutMs: number) => Promise<void>>;
 }
 
 type ClaimMany = (requests: Array<ClaimRequest>) => Promise<ClaimManyResult>;
@@ -85,7 +90,9 @@ export class ClaimBatcher {
       const requests = group.map((pending) => pending.request);
       // listen before claiming, so a wake-up between the claim and the wait
       // is not missed
-      const waitForWake = this.wait ? await this.wait.listen() : null;
+      const waitForWake = this.wait
+        ? await this.wait.listen(this.wait.waitMs)
+        : null;
       let { runs, nextAvailableAt, now } = await this.claimMany(requests);
       if (runs.length === 0 && this.wait && waitForWake && !this.stopped) {
         // wake for new work, or when the next delayed run or lease is due
