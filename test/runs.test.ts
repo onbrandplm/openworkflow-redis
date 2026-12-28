@@ -1,5 +1,6 @@
-import { createBackend, createRedis } from "./support.js";
 import { afterAll, describe, expect, test } from "vitest";
+
+import { createBackend, createRedis } from "./support.js";
 
 describe("workflow runs", () => {
   const redis = createRedis();

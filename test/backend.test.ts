@@ -1,6 +1,7 @@
-import { createBackend, createRedis } from "./support.js";
 import { testBackend } from "openworkflow/testing";
 import { afterAll } from "vitest";
+
+import { createBackend, createRedis } from "./support.js";
 
 const redis = createRedis();
 

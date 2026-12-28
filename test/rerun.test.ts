@@ -1,7 +1,9 @@
-import { createBackend, createRedis, finish, history } from "./support.js";
 import assert from "node:assert";
+
 import { OpenWorkflow } from "openworkflow";
 import { afterAll, describe, expect, test } from "vitest";
+
+import { createBackend, createRedis, finish, history } from "./support.js";
 
 describe("reruns", () => {
   const redis = createRedis();

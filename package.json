@@ -12,6 +12,11 @@
     "workflow"
   ],
   "license": "MIT",
+  "files": [
+    "dist",
+    "!*.tsbuildinfo",
+    "DURABILITY.md"
+  ],
   "type": "module",
   "exports": {
     "./ioredis": {
@@ -23,34 +28,27 @@
       "default": "./dist/upstash/index.js"
     }
   },
-  "files": [
-    "dist",
-    "!*.tsbuildinfo",
-    "DURABILITY.md"
-  ],
   "scripts": {
     "bench": "node bench/bench.ts",
     "build": "npm run clean && tsc -p tsconfig.build.json",
     "ci": "npm run format && npm run lint && npm run typecheck && npm run build && npm test",
     "clean": "rm -rf dist",
-    "format": "prettier --check .",
-    "format:fix": "prettier --write .",
+    "format": "oxfmt --check",
+    "format:fix": "oxfmt",
     "lint": "oxlint .",
     "prepublishOnly": "npm run build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "@trivago/prettier-plugin-sort-imports": "^7.0.0",
     "@tsconfig/node22": "^22.0.8",
     "@tsconfig/strictest": "^2.0.9",
     "@types/node": "^24.19.5",
     "@upstash/redis": "^1.41.1",
     "ioredis": "^5.11.1",
     "openworkflow": "^0.12.0",
+    "oxfmt": "^0.85.0",
     "oxlint": "^1.100.0",
-    "prettier": "^3.10.3",
-    "prettier-plugin-packagejson": "^3.1.0",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2"
   },

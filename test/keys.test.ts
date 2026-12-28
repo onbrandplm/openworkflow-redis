@@ -1,5 +1,6 @@
-import { keys } from "../src/keys.js";
 import { describe, expect, test } from "vitest";
+
+import { keys } from "../src/keys.js";
 
 describe("keys", () => {
   const k = keys("ow", "ns1");

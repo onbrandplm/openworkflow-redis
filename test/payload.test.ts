@@ -1,10 +1,11 @@
+import { describe, expect, test } from "vitest";
+
 import {
   decodePayload,
   encodeError,
   encodePayload,
   PayloadTooLargeError,
 } from "../src/payload.js";
-import { describe, expect, test } from "vitest";
 
 const bytes = (value: string): number => Buffer.byteLength(value, "utf8");
 

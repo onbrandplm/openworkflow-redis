@@ -1,6 +1,7 @@
+import type { Cluster, Redis } from "ioredis";
+
 import type { RedisCommand, RedisExecutor } from "../executor.js";
 import { SCRIPTS } from "../scripts/index.js";
-import type { Cluster, Redis } from "ioredis";
 
 type ScriptCommand = (...args: Array<string | number>) => Promise<unknown>;
 

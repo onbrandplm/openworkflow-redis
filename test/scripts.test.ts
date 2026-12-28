@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
+
+import { afterAll, describe, expect, test } from "vitest";
+
 import { IoredisExecutor } from "../src/ioredis/executor.js";
 import { createRedis } from "./support.js";
-import { randomUUID } from "node:crypto";
-import { afterAll, describe, expect, test } from "vitest";
 
 describe("IoredisExecutor", () => {
   const redis = createRedis();

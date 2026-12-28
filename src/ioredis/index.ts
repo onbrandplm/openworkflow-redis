@@ -1,7 +1,8 @@
+import type { Cluster, Redis } from "ioredis";
+
 import { BackendCore } from "../backend.js";
 import type { BackendOptions } from "../backend.js";
 import { IoredisExecutor } from "./executor.js";
-import type { Cluster, Redis } from "ioredis";
 
 export type { BackendOptions, KeepRuns } from "../backend.js";
 export { IoredisExecutor } from "./executor.js";
