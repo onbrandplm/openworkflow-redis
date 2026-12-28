@@ -31,7 +31,6 @@ for _, step_id in ipairs(redis.call('SMEMBERS', P .. ':sigwait:' .. a.signal)) d
         redis.call('PERSIST', dkey .. ':chunk:data')
         redis.call('HSET', dkey, 'data', '@chunks:' .. ms(tonumber(a.dataUpload.count)))
       end
-      redis.call('SADD', P .. ':run:' .. step[3] .. ':sigdels', step_id)
       if not seen[step[3]] then
         seen[step[3]] = true
         delivered[#delivered + 1] = step[3]

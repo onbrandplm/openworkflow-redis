@@ -1,3 +1,5 @@
+import { RETENTION_LIB } from "./retention.js";
+
 /**
  * Lua helpers prepended to every script. KEYS[1] is the namespace hash tag
  * (`Keys.p`); every other key is built from it, so all keys a script touches
@@ -9,7 +11,7 @@
  * Scripts are not rolled back on error, so every check happens before the
  * first write.
  */
-export const LIB = String.raw`
+const SHARED = String.raw`
 local P = KEYS[1]
 local TERMINAL = { completed = true, succeeded = true, failed = true, canceled = true }
 local ACTIVE = { pending = true, running = true, sleeping = true }
@@ -160,23 +162,17 @@ local function wake_parent_step(step_id, child_ns, child_id, now)
   return false
 end
 
--- Retention hook, run once when a run reaches a final status.
-local function after_finish(id, run, now)
+local function idem_key(workflow_name, key)
+  return P .. ':idem:' .. string.len(workflow_name) .. ':' .. workflow_name .. ':' .. key
 end
 
--- Retention hook, run on every claim so age limits hold on idle queues.
-local function after_claim(now)
-end
+--RETENTION--
 
 on_finish = function(id, run, now)
   if run.parentStepAttemptId and run.parentStepAttemptNamespaceId == run.namespaceId then
     wake_parent_step(run.parentStepAttemptId, run.namespaceId, id, now)
   end
   after_finish(id, run, now)
-end
-
-local function idem_key(workflow_name, key)
-  return P .. ':idem:' .. string.len(workflow_name) .. ':' .. workflow_name .. ':' .. key
 end
 
 -- Insert a pending run from a table of fields. With dedupe, a run with the
@@ -280,3 +276,6 @@ local function step_member(step)
   return string.format('%010d', index) .. ':' .. step.id
 end
 `;
+
+/** The shared library with the retention helpers spliced in. */
+export const LIB = SHARED.replace("--RETENTION--", RETENTION_LIB);

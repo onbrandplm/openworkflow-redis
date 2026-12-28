@@ -64,6 +64,7 @@ import {
   splitIntoParts,
 } from "./payload.js";
 import type { OversizedPolicy } from "./payload.js";
+import { normalizeKeep } from "./retention.js";
 import {
   asRow,
   asRows,
@@ -112,12 +113,22 @@ export class BackendCore implements Backend {
   protected readonly oversizedPayload: OversizedPolicy;
   protected readonly keyPrefix: string;
   protected readonly claims: ClaimBatcher;
+  /** Retention options as scripts take them (ARGV[2]). */
+  protected readonly retention: string;
 
   constructor(executor: RedisExecutor, options: BackendOptions) {
     this.executor = executor;
     this.namespaceId = options.namespaceId ?? DEFAULT_NAMESPACE_ID;
     this.keyPrefix = options.keyPrefix ?? "ow";
     this.keys = keys(this.keyPrefix, this.namespaceId);
+    // nulls are dropped: cjson would decode them as a truthy sentinel
+    this.retention = JSON.stringify(
+      {
+        complete: normalizeKeep(options.removeOnComplete),
+        fail: normalizeKeep(options.removeOnFail),
+      },
+      (_key, value: unknown) => value ?? undefined,
+    );
     this.claims = new ClaimBatcher((requests) => this.claimMany(requests));
     this.maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
     this.oversizedPayload = options.oversizedPayload ?? "error";
@@ -132,7 +143,11 @@ export class BackendCore implements Backend {
    * @returns Parsed reply
    */
   protected async call(name: string, args: object): Promise<unknown> {
-    return await this.executor.run(name, [this.keys.p], [JSON.stringify(args)]);
+    return await this.executor.run(
+      name,
+      [this.keys.p],
+      [JSON.stringify(args), this.retention],
+    );
   }
 
   /**
@@ -229,7 +244,11 @@ export class BackendCore implements Backend {
    * @param row - Record hash as a script returned it
    * @returns The row with JSON text in every payload field
    */
-  protected async hydrate(recordKey: string, row: Row): Promise<Row> {
+  protected async hydrate(
+    recordKey: string,
+    row: Row,
+    missing: "throw" | "null" = "throw",
+  ): Promise<Row> {
     let resolved = row;
     for (const [field, value] of Object.entries(row)) {
       if (value === REPLAY_MARKER) {
@@ -243,13 +262,22 @@ export class BackendCore implements Backend {
             ["LINDEX", `${recordKey}:chunk:${field}`, index],
           ]);
           if (typeof part !== "string") {
-            throw new TypeError(
-              `Chunk ${String(index)} of "${field}" is missing; the record was removed while it was being read`,
-            );
+            if (missing === "throw") {
+              throw new TypeError(
+                `Chunk ${String(index)} of "${field}" is missing; the record was removed while it was being read`,
+              );
+            }
+            parts.length = 0;
+            break;
           }
           parts.push(part);
         }
-        resolved = { ...resolved, [field]: joinParts(parts) };
+        if (parts.length === count) {
+          resolved = { ...resolved, [field]: joinParts(parts) };
+        } else {
+          const { [field]: _gone, ...rest } = resolved;
+          resolved = rest;
+        }
       }
     }
     return resolved;
@@ -264,9 +292,12 @@ export class BackendCore implements Backend {
     return encodeError(error, this.maxPayloadBytes);
   }
 
-  protected async toRun(row: Row): Promise<WorkflowRun> {
+  protected async toRun(
+    row: Row,
+    missing: "throw" | "null" = "throw",
+  ): Promise<WorkflowRun> {
     return rowToWorkflowRun(
-      await this.hydrate(this.keys.run(row["id"] ?? ""), row),
+      await this.hydrate(this.keys.run(row["id"] ?? ""), row, missing),
     );
   }
 
@@ -450,7 +481,9 @@ export class BackendCore implements Backend {
   ): Promise<WorkflowRun> {
     const row = asRow(reply);
     requireRow(row, operation);
-    const run = await this.toRun(row);
+    // retention may have removed the run, and its chunks, in the same script
+    // that finished it; chunked fields then read as null
+    const run = await this.toRun(row, "null");
     await this.wakeParentElsewhere(run);
     return run;
   }
@@ -512,7 +545,7 @@ export class BackendCore implements Backend {
   async completeWorkflowRun(
     params: Readonly<CompleteWorkflowRunParams>,
   ): Promise<WorkflowRun> {
-    return await this.ownedRun(
+    const run = await this.ownedRun(
       await this.call("owCompleteRun", {
         id: params.workflowRunId,
         workerId: params.workerId,
@@ -520,6 +553,9 @@ export class BackendCore implements Backend {
       }),
       "mark workflow run completed",
     );
+    // the stored output is what the caller passed, so there is no need to
+    // depend on reading it back (it may already be removed by retention)
+    return { ...run, output: params.output };
   }
 
   async failWorkflowRun(
@@ -576,7 +612,7 @@ export class BackendCore implements Backend {
     const reply = (await this.call("owCancelRun", {
       id: params.workflowRunId,
     })) as { changed: boolean; run?: Row };
-    const run = reply.run ? await this.toRun(reply.run) : null;
+    const run = reply.run ? await this.toRun(reply.run, "null") : null;
     if (!reply.changed) {
       return resolveCancelWorkflowRunConflict(params.workflowRunId, run);
     }
