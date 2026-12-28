@@ -1,10 +1,18 @@
 /**
  * Lua helpers prepended to every script. KEYS[1] is the namespace hash tag
- * (`Keys.p`); all other keys are built from it, so every key a script
- * touches is in the same slot.
+ * (`Keys.p`); every other key is built from it, so all keys a script touches
+ * are in the same slot. Key names here mirror `keys.ts`.
+ *
+ * Records are hashes whose values are all strings: timestamps are epoch
+ * milliseconds, payloads are JSON text, an absent field is null.
+ *
+ * Scripts are not rolled back on error, so every check happens before the
+ * first write.
  */
 export const LIB = String.raw`
 local P = KEYS[1]
+local TERMINAL = { completed = true, succeeded = true, failed = true, canceled = true }
+local ACTIVE = { pending = true, running = true, sleeping = true }
 
 local function now_ms()
   local t = redis.call('TIME')
@@ -13,5 +21,258 @@ end
 
 local function ms(n)
   return string.format('%.0f', n)
+end
+
+local function hgetall(key)
+  local flat = redis.call('HGETALL', key)
+  if #flat == 0 then return nil end
+  local t = {}
+  for i = 1, #flat, 2 do t[flat[i]] = flat[i + 1] end
+  return t
+end
+
+local function rkey(id) return P .. ':run:' .. id end
+local function skey(id) return P .. ':step:' .. id end
+local function get_run(id) return hgetall(rkey(id)) end
+local function get_step(id) return hgetall(skey(id)) end
+
+local function is_chunked(v)
+  return type(v) == 'string' and string.sub(v, 1, 8) == '@chunks:'
+end
+
+-- A field value is a string (stored inline), false (removed), or a table
+-- { upload = id, count = n } naming chunk parts staged by the client.
+-- Returns false when a staged upload is missing or incomplete.
+local function uploads_ready(fields)
+  for _, v in pairs(fields) do
+    if type(v) == 'table' then
+      if redis.call('LLEN', P .. ':stage:' .. v.upload) ~= tonumber(v.count) then
+        return false
+      end
+    end
+  end
+  return true
+end
+
+local UPLOAD_INCOMPLETE = 'OWR_UPLOAD_INCOMPLETE chunk upload incomplete'
+
+-- Apply field changes to a record hash and to the in-memory copy, moving
+-- staged chunk parts into place and dropping the parts they replace.
+local function apply(key, rec, changes)
+  local set, del = {}, {}
+  for field, v in pairs(changes) do
+    if is_chunked(rec[field]) then
+      redis.call('DEL', key .. ':chunk:' .. field)
+    end
+    if v == false then
+      if rec[field] ~= nil then del[#del + 1] = field end
+      rec[field] = nil
+    else
+      if type(v) == 'table' then
+        local chunk_key = key .. ':chunk:' .. field
+        redis.call('RENAME', P .. ':stage:' .. v.upload, chunk_key)
+        redis.call('PERSIST', chunk_key)
+        v = '@chunks:' .. ms(tonumber(v.count))
+      end
+      rec[field] = v
+      set[#set + 1] = field
+      set[#set + 1] = v
+    end
+  end
+  if #set > 0 then redis.call('HSET', key, unpack(set)) end
+  if #del > 0 then redis.call('HDEL', key, unpack(del)) end
+end
+
+-- Delete a record hash together with the chunk parts of its fields.
+local function delete_record(key, rec)
+  if rec then
+    for field, v in pairs(rec) do
+      if is_chunked(v) then redis.call('DEL', key .. ':chunk:' .. field) end
+    end
+  end
+  redis.call('DEL', key)
+end
+
+local function wake()
+  redis.call('PUBLISH', P .. ':wake', '1')
+end
+
+-- Keep the status, claim and deadline indexes in step with a run.
+local function index_run(id, old_status, run)
+  if old_status ~= run.status then
+    if old_status then redis.call('ZREM', P .. ':runs:status:' .. old_status, id) end
+    redis.call('ZADD', P .. ':runs:status:' .. run.status, run.createdAt, id)
+  end
+  redis.call('ZREM', P .. ':claim:pending', id)
+  redis.call('ZREM', P .. ':claim:running', id)
+  if TERMINAL[run.status] then
+    redis.call('ZREM', P .. ':runs:deadline', id)
+  else
+    if run.availableAt then
+      local queue = (run.status == 'pending') and 'pending' or 'running'
+      redis.call('ZADD', P .. ':claim:' .. queue, run.availableAt, id)
+    end
+    if run.deadlineAt then
+      redis.call('ZADD', P .. ':runs:deadline', run.deadlineAt, id)
+    else
+      redis.call('ZREM', P .. ':runs:deadline', id)
+    end
+  end
+end
+
+local on_finish
+
+-- Change a run. The run argument is the table from get_run and is updated in place.
+local function update_run(id, run, changes, now)
+  local old_status = run.status
+  if changes.updatedAt == nil then changes.updatedAt = ms(now) end
+  apply(rkey(id), run, changes)
+  index_run(id, old_status, run)
+  if TERMINAL[run.status] then
+    if not TERMINAL[old_status] then on_finish(id, run, now) end
+  elseif run.availableAt and not run.workerId and tonumber(run.availableAt) <= now then
+    wake()
+  end
+end
+
+-- Make a waiting run claimable now, unless it already is.
+local function wake_run_now(id, run, now)
+  if (not run.availableAt) or tonumber(run.availableAt) > now then
+    update_run(id, run, { availableAt = ms(now) }, now)
+  else
+    update_run(id, run, {}, now)
+  end
+end
+
+-- A child run finished: wake the parent run waiting on it in this namespace.
+local function wake_parent_step(step_id, child_ns, child_id, now)
+  local step = get_step(step_id)
+  if not step or step.kind ~= 'workflow' or step.status ~= 'running' then return false end
+  if step.childWorkflowRunNamespaceId ~= child_ns or step.childWorkflowRunId ~= child_id then
+    return false
+  end
+  local parent = get_run(step.workflowRunId)
+  if not parent then return false end
+  if parent.status == 'sleeping' or (parent.status == 'running' and not parent.workerId) then
+    wake_run_now(step.workflowRunId, parent, now)
+    return true
+  end
+  return false
+end
+
+-- Retention hook, run once when a run reaches a final status.
+local function after_finish(id, run, now)
+end
+
+on_finish = function(id, run, now)
+  if run.parentStepAttemptId and run.parentStepAttemptNamespaceId == run.namespaceId then
+    wake_parent_step(run.parentStepAttemptId, run.namespaceId, id, now)
+  end
+  after_finish(id, run, now)
+end
+
+local function idem_key(workflow_name, key)
+  return P .. ':idem:' .. string.len(workflow_name) .. ':' .. workflow_name .. ':' .. key
+end
+
+-- Insert a pending run from a table of fields. With dedupe, a run with the
+-- same workflow name and idempotency key created at or after idem_cutoff is
+-- returned instead.
+local function insert_run(r, now, dedupe, idem_period_ms, idem_cutoff)
+  if r.idempotencyKey then
+    local ik = idem_key(r.workflowName, r.idempotencyKey)
+    if dedupe then
+      local existing_id = redis.call('GET', ik)
+      if existing_id then
+        local existing = get_run(existing_id)
+        -- the window is measured on the caller's clock, as the SQL backends do
+        if existing and tonumber(existing.createdAt) >= tonumber(idem_cutoff) then
+          return existing
+        end
+      end
+      redis.call('SET', ik, r.id, 'PX', idem_period_ms)
+    else
+      redis.call('SET', ik, r.id, 'PX', idem_period_ms, 'NX')
+    end
+  end
+  local run = {}
+  local fields = {}
+  for k, v in pairs(r) do fields[k] = v end
+  fields.status = 'pending'
+  fields.attempts = '0'
+  fields.createdAt = ms(now)
+  fields.updatedAt = ms(now)
+  if not fields.availableAt then fields.availableAt = ms(now) end
+  apply(rkey(r.id), run, fields)
+  redis.call('ZADD', P .. ':runs:all', run.createdAt, r.id)
+  redis.call('ZADD', P .. ':runs:wf:' .. run.workflowName, run.createdAt, r.id)
+  index_run(r.id, nil, run)
+  if run.parentStepAttemptId and run.parentStepAttemptNamespaceId == run.namespaceId then
+    local parent_step = redis.call('HGET', skey(run.parentStepAttemptId), 'workflowRunId')
+    if parent_step then
+      redis.call('SADD', P .. ':run:' .. parent_step .. ':children', r.id)
+      redis.call('HSET', rkey(r.id), 'parentRunId', parent_step)
+      run.parentRunId = parent_step
+    end
+  end
+  if tonumber(run.availableAt) <= now then wake() end
+  return run
+end
+
+-- Members of a sorted set in (score, member) order from a cursor, at most n.
+-- accept(member) filters; the cursor itself is excluded.
+local function list_members(zkey, desc, cscore, cmember, n, accept)
+  local out = {}
+  local function take(members)
+    for _, m in ipairs(members) do
+      if #out >= n then return end
+      if (not accept) or accept(m) then out[#out + 1] = m end
+    end
+  end
+  if cscore then
+    local same
+    if desc then
+      same = redis.call('ZREVRANGEBYSCORE', zkey, cscore, cscore)
+    else
+      same = redis.call('ZRANGEBYSCORE', zkey, cscore, cscore)
+    end
+    local beyond = {}
+    for _, m in ipairs(same) do
+      if (desc and m < cmember) or ((not desc) and m > cmember) then
+        beyond[#beyond + 1] = m
+      end
+    end
+    take(beyond)
+  end
+  local offset = 0
+  local page = math.max(n, 100)
+  while #out < n do
+    local batch
+    if desc then
+      batch = redis.call('ZREVRANGEBYSCORE', zkey, cscore and ('(' .. cscore) or '+inf', '-inf', 'LIMIT', offset, page)
+    else
+      batch = redis.call('ZRANGEBYSCORE', zkey, cscore and ('(' .. cscore) or '-inf', '+inf', 'LIMIT', offset, page)
+    end
+    if #batch == 0 then break end
+    take(batch)
+    offset = offset + #batch
+  end
+  return out
+end
+
+-- cjson encodes an empty Lua table as an object; the client treats a
+-- missing or non-array "rows" as empty.
+local function rows_reply(rows)
+  return cjson.encode({ rows = rows, n = #rows })
+end
+
+local function run_owned(run, worker_id)
+  return run and run.status == 'running' and run.workerId == worker_id
+end
+
+-- Sorted-set member of a step attempt: orders by step index, then id.
+local function step_member(step)
+  local index = step.stepIndex and (tonumber(step.stepIndex) + 1) or 0
+  return string.format('%010d', index) .. ':' .. step.id
 end
 `;

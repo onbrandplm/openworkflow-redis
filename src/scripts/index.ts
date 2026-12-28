@@ -1,4 +1,5 @@
 import { LIB } from "./lib.js";
+import { RUN_SCRIPTS } from "./runs.js";
 
 /** A Lua script and the number of KEYS it takes. */
 export interface ScriptDefinition {
@@ -8,6 +9,7 @@ export interface ScriptDefinition {
 
 const sources: Record<string, string> = {
   owNow: `return cjson.encode(now_ms())`,
+  ...RUN_SCRIPTS,
 };
 
 /** Every script by name, with the shared library prepended. */

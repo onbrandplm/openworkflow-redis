@@ -1,138 +1,393 @@
 import type { RedisExecutor } from "./executor.js";
 import { keys } from "./keys.js";
 import type { Keys } from "./keys.js";
-import { DEFAULT_NAMESPACE_ID } from "openworkflow/backend";
+import { encodePayload } from "./payload.js";
+import type { OversizedPolicy } from "./payload.js";
+import {
+  asRow,
+  asRows,
+  rowToStepAttempt,
+  rowToWorkflowRun,
+  rowToWorkflowSchedule,
+} from "./rows.js";
+import type { Row } from "./rows.js";
+import { randomUUID } from "node:crypto";
+import {
+  buildPaginatedResponse,
+  decodeListCursor,
+  DEFAULT_NAMESPACE_ID,
+  DEFAULT_PAGINATION_PAGE_SIZE,
+  DEFAULT_RUN_IDEMPOTENCY_PERIOD_MS,
+  toWorkflowRunCounts,
+} from "openworkflow/backend";
+import type {
+  Backend,
+  CancelWorkflowRunParams,
+  ClaimWorkflowRunParams,
+  CompleteStepAttemptParams,
+  CompleteWorkflowRunParams,
+  CreateStepAttemptParams,
+  CreateWorkflowRunParams,
+  EnqueueScheduledRunsParams,
+  ExtendWorkflowRunLeaseParams,
+  FailStepAttemptParams,
+  FailWorkflowRunParams,
+  GetSignalDeliveryParams,
+  GetStepAttemptParams,
+  GetWorkflowRunParams,
+  JsonValue,
+  ListStepAttemptsParams,
+  ListWorkflowRunsParams,
+  PaginatedResponse,
+  PaginationOptions,
+  RerunWorkflowRunParams,
+  RescheduleWorkflowRunAfterFailedStepAttemptParams,
+  SendSignalParams,
+  SendSignalResult,
+  SetStepAttemptChildWorkflowRunParams,
+  SleepWorkflowRunParams,
+  StepAttempt,
+  WorkflowRun,
+  WorkflowRunCounts,
+  WorkflowSchedule,
+  WorkflowScheduleDefinition,
+  WorkflowScheduleIdParams,
+} from "openworkflow/backend";
 
 /** How many finished runs to keep, in BullMQ's shape. `age` is in seconds. */
 export type KeepRuns = boolean | number | { age?: number; count?: number };
 
 /** Options shared by every transport. */
 export interface BackendOptions {
+  /** Namespace of this backend's runs. Default `"default"`. */
   namespaceId?: string;
+  /** First part of every key. Default `"ow"`. */
   keyPrefix?: string;
+  /** Largest payload stored in one piece, in bytes. Default 1 MiB. */
   maxPayloadBytes?: number;
-  oversizedPayload?: "error" | "chunk" | "replay";
+  /** What to do with a larger payload. Default `"error"`. */
+  oversizedPayload?: OversizedPolicy;
+  /** Which completed runs to keep. Default: all. */
   removeOnComplete?: KeepRuns;
+  /** Which failed and canceled runs to keep. Default: all. */
   removeOnFail?: KeepRuns;
 }
 
+/** A payload field as scripts take it: JSON text, or absent for null. */
+type FieldValue = string | undefined;
+
+const DEFAULT_MAX_PAYLOAD_BYTES = 1_048_576;
+
 /** The Redis backend, independent of transport. */
-export class BackendCore {
+export class BackendCore implements Backend {
   protected readonly executor: RedisExecutor;
   protected readonly namespaceId: string;
   protected readonly keys: Keys;
+  protected readonly maxPayloadBytes: number;
+  protected readonly oversizedPayload: OversizedPolicy;
 
   constructor(executor: RedisExecutor, options: BackendOptions) {
     this.executor = executor;
     this.namespaceId = options.namespaceId ?? DEFAULT_NAMESPACE_ID;
     this.keys = keys(options.keyPrefix ?? "ow", this.namespaceId);
+    this.maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
+    this.oversizedPayload = options.oversizedPayload ?? "error";
   }
 
-  upsertWorkflowSchedule(): never {
-    throw new Error("not implemented");
+  // ---- plumbing -----------------------------------------------------------
+
+  /**
+   * Run a script on this namespace.
+   * @param name - Script name
+   * @param args - The script's JSON argument
+   * @returns Parsed reply
+   */
+  protected async call(name: string, args: object): Promise<unknown> {
+    return await this.executor.run(name, [this.keys.p], [JSON.stringify(args)]);
   }
 
-  getWorkflowSchedule(): never {
-    throw new Error("not implemented");
+  /**
+   * Encode a payload field, applying the size policy.
+   * @param field - Field name
+   * @param value - Payload
+   * @returns JSON text, or undefined for null
+   */
+  // oxlint-disable-next-line typescript/require-await -- chunk uploads will await
+  protected async encode(
+    field: string,
+    value: JsonValue | null | undefined,
+  ): Promise<FieldValue> {
+    if (value === null || value === undefined) return undefined;
+    const encoded = encodePayload(field, value, {
+      maxPayloadBytes: this.maxPayloadBytes,
+      policy: "error",
+      replayAllowed: false,
+    });
+    if (encoded.kind !== "inline") throw new Error("unreachable");
+    return encoded.value;
   }
 
-  listWorkflowSchedules(): never {
-    throw new Error("not implemented");
+  // oxlint-disable-next-line typescript/require-await -- chunk reads will await
+  protected async toRun(row: Row): Promise<WorkflowRun> {
+    return rowToWorkflowRun(row);
   }
 
-  pauseWorkflowSchedule(): never {
-    throw new Error("not implemented");
+  // oxlint-disable-next-line typescript/require-await -- chunk reads will await
+  protected async toStep(row: Row): Promise<StepAttempt> {
+    return rowToStepAttempt(row);
   }
 
-  deleteWorkflowSchedule(): never {
-    throw new Error("not implemented");
+  // oxlint-disable-next-line typescript/require-await -- chunk reads will await
+  protected async toSchedule(row: Row): Promise<WorkflowSchedule> {
+    return rowToWorkflowSchedule(row);
   }
 
-  enqueueScheduledRuns(): never {
-    throw new Error("not implemented");
+  // ---- workflow runs ------------------------------------------------------
+
+  /**
+   * Build the field table of a new run.
+   * @param id - Run id
+   * @param params - Run parameters
+   * @returns Fields for the insert script
+   */
+  protected async runFields(
+    id: string,
+    params: Readonly<CreateWorkflowRunParams>,
+  ): Promise<Record<string, FieldValue>> {
+    return {
+      id,
+      namespaceId: this.namespaceId,
+      workflowName: params.workflowName,
+      version: params.version ?? undefined,
+      idempotencyKey: params.idempotencyKey ?? undefined,
+      config: await this.encode("config", params.config),
+      context: await this.encode("context", params.context),
+      input: await this.encode("input", params.input),
+      parentStepAttemptNamespaceId:
+        params.parentStepAttemptNamespaceId ?? undefined,
+      parentStepAttemptId: params.parentStepAttemptId ?? undefined,
+      availableAt: toMs(params.availableAt),
+      deadlineAt: toMs(params.deadlineAt),
+    };
   }
 
-  createWorkflowRun(): never {
-    throw new Error("not implemented");
+  async createWorkflowRun(
+    params: Readonly<CreateWorkflowRunParams>,
+  ): Promise<WorkflowRun> {
+    const row = asRow(
+      await this.call("owCreateRun", {
+        run: await this.runFields(randomUUID(), params),
+        dedupe: true,
+        idemPeriodMs: DEFAULT_RUN_IDEMPOTENCY_PERIOD_MS,
+        idemCutoff: Date.now() - DEFAULT_RUN_IDEMPOTENCY_PERIOD_MS,
+      }),
+    );
+    if (!row) throw new Error("Failed to create workflow run");
+    return await this.toRun(row);
   }
 
-  rerunWorkflowRun(): never {
-    throw new Error("not implemented");
+  async getWorkflowRun(
+    params: Readonly<GetWorkflowRunParams>,
+  ): Promise<WorkflowRun | null> {
+    const row = asRow(
+      await this.call("owGetRun", { id: params.workflowRunId }),
+    );
+    return row ? await this.toRun(row) : null;
   }
 
-  getWorkflowRun(): never {
-    throw new Error("not implemented");
+  async listWorkflowRuns(
+    params: Readonly<ListWorkflowRunsParams>,
+  ): Promise<PaginatedResponse<WorkflowRun>> {
+    const limit = params.limit ?? DEFAULT_PAGINATION_PAGE_SIZE;
+    const cursor = decodeListCursor(params);
+    let index = "runs:all";
+    let status: string | undefined;
+    if (params.workflowName) {
+      index = `runs:wf:${params.workflowName}`;
+      status = params.status;
+    } else if (params.status) {
+      index = `runs:status:${params.status}`;
+    }
+    const rows = asRows(
+      await this.call("owListRuns", {
+        index,
+        status,
+        // newest first; a `before` cursor walks the other way
+        desc: !params.before,
+        cursorScore: cursor ? String(cursor.createdAt.getTime()) : undefined,
+        cursorId: cursor?.id,
+        limit: limit + 1,
+      }),
+    );
+    const runs = await Promise.all(rows.map((row) => this.toRun(row)));
+    return buildPaginatedResponse(runs, limit, !!params.after, !!params.before);
   }
 
-  listWorkflowRuns(): never {
-    throw new Error("not implemented");
+  async countWorkflowRuns(): Promise<WorkflowRunCounts> {
+    // safety: the script replies with a count per status.
+    const counts = (await this.call("owCountRuns", {})) as Record<
+      string,
+      number
+    >;
+    return toWorkflowRunCounts(
+      Object.entries(counts).map(([status, count]) => ({ status, count })),
+    );
   }
 
-  countWorkflowRuns(): never {
-    throw new Error("not implemented");
+  rerunWorkflowRun(
+    _params: Readonly<RerunWorkflowRunParams>,
+  ): Promise<WorkflowRun> {
+    return notImplemented();
   }
 
-  claimWorkflowRun(): never {
-    throw new Error("not implemented");
+  claimWorkflowRun(
+    _params: Readonly<ClaimWorkflowRunParams>,
+  ): Promise<WorkflowRun | null> {
+    return notImplemented();
   }
 
-  extendWorkflowRunLease(): never {
-    throw new Error("not implemented");
+  extendWorkflowRunLease(
+    _params: Readonly<ExtendWorkflowRunLeaseParams>,
+  ): Promise<WorkflowRun> {
+    return notImplemented();
   }
 
-  sleepWorkflowRun(): never {
-    throw new Error("not implemented");
+  sleepWorkflowRun(
+    _params: Readonly<SleepWorkflowRunParams>,
+  ): Promise<WorkflowRun> {
+    return notImplemented();
   }
 
-  completeWorkflowRun(): never {
-    throw new Error("not implemented");
+  completeWorkflowRun(
+    _params: Readonly<CompleteWorkflowRunParams>,
+  ): Promise<WorkflowRun> {
+    return notImplemented();
   }
 
-  failWorkflowRun(): never {
-    throw new Error("not implemented");
+  failWorkflowRun(
+    _params: Readonly<FailWorkflowRunParams>,
+  ): Promise<WorkflowRun> {
+    return notImplemented();
   }
 
-  rescheduleWorkflowRunAfterFailedStepAttempt(): never {
-    throw new Error("not implemented");
+  rescheduleWorkflowRunAfterFailedStepAttempt(
+    _params: Readonly<RescheduleWorkflowRunAfterFailedStepAttemptParams>,
+  ): Promise<WorkflowRun> {
+    return notImplemented();
   }
 
-  cancelWorkflowRun(): never {
-    throw new Error("not implemented");
+  cancelWorkflowRun(
+    _params: Readonly<CancelWorkflowRunParams>,
+  ): Promise<WorkflowRun> {
+    return notImplemented();
   }
 
-  createStepAttempt(): never {
-    throw new Error("not implemented");
+  // ---- step attempts ------------------------------------------------------
+
+  createStepAttempt(
+    _params: Readonly<CreateStepAttemptParams>,
+  ): Promise<StepAttempt> {
+    return notImplemented();
   }
 
-  getStepAttempt(): never {
-    throw new Error("not implemented");
+  getStepAttempt(
+    _params: Readonly<GetStepAttemptParams>,
+  ): Promise<StepAttempt | null> {
+    return notImplemented();
   }
 
-  listStepAttempts(): never {
-    throw new Error("not implemented");
+  listStepAttempts(
+    _params: Readonly<ListStepAttemptsParams>,
+  ): Promise<PaginatedResponse<StepAttempt>> {
+    return notImplemented();
   }
 
-  completeStepAttempt(): never {
-    throw new Error("not implemented");
+  completeStepAttempt(
+    _params: Readonly<CompleteStepAttemptParams>,
+  ): Promise<StepAttempt> {
+    return notImplemented();
   }
 
-  failStepAttempt(): never {
-    throw new Error("not implemented");
+  failStepAttempt(
+    _params: Readonly<FailStepAttemptParams>,
+  ): Promise<StepAttempt> {
+    return notImplemented();
   }
 
-  setStepAttemptChildWorkflowRun(): never {
-    throw new Error("not implemented");
+  setStepAttemptChildWorkflowRun(
+    _params: Readonly<SetStepAttemptChildWorkflowRunParams>,
+  ): Promise<StepAttempt> {
+    return notImplemented();
   }
 
-  sendSignal(): never {
-    throw new Error("not implemented");
+  // ---- signals ------------------------------------------------------------
+
+  sendSignal(_params: Readonly<SendSignalParams>): Promise<SendSignalResult> {
+    return notImplemented();
   }
 
-  getSignalDelivery(): never {
-    throw new Error("not implemented");
+  getSignalDelivery(
+    _params: Readonly<GetSignalDeliveryParams>,
+  ): Promise<JsonValue | undefined> {
+    return notImplemented();
   }
+
+  // ---- schedules ----------------------------------------------------------
+
+  upsertWorkflowSchedule(
+    _params: Readonly<WorkflowScheduleDefinition>,
+  ): Promise<WorkflowSchedule> {
+    return notImplemented();
+  }
+
+  getWorkflowSchedule(
+    _params: Readonly<WorkflowScheduleIdParams>,
+  ): Promise<WorkflowSchedule | null> {
+    return notImplemented();
+  }
+
+  listWorkflowSchedules(
+    _params: Readonly<PaginationOptions>,
+  ): Promise<PaginatedResponse<WorkflowSchedule>> {
+    return notImplemented();
+  }
+
+  pauseWorkflowSchedule(
+    _params: Readonly<WorkflowScheduleIdParams & { paused: boolean }>,
+  ): Promise<WorkflowSchedule> {
+    return notImplemented();
+  }
+
+  deleteWorkflowSchedule(
+    _params: Readonly<WorkflowScheduleIdParams>,
+  ): Promise<void> {
+    return notImplemented();
+  }
+
+  enqueueScheduledRuns(
+    _params: Readonly<EnqueueScheduledRunsParams>,
+  ): Promise<number> {
+    return notImplemented();
+  }
+
+  // ---- lifecycle ----------------------------------------------------------
 
   async stop(): Promise<void> {
     await this.executor.close();
   }
+}
+
+function notImplemented(): Promise<never> {
+  return Promise.reject(new Error("not implemented"));
+}
+
+/**
+ * Epoch milliseconds of a date, as scripts take them.
+ * @param value - Date, or null
+ * @returns Milliseconds as a string, or undefined for null
+ */
+export function toMs(
+  value: Readonly<Date> | null | undefined,
+): string | undefined {
+  return value ? String(value.getTime()) : undefined;
 }
