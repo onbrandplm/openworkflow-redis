@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import type { Redis } from "ioredis";
 import { OpenWorkflow } from "openworkflow";
 import type { RetryPolicy } from "openworkflow";
 import type {
@@ -8,9 +9,13 @@ import type {
 } from "openworkflow/backend";
 import { afterAll, describe, expect, test } from "vitest";
 
-import type { BackendCore, KeepRuns } from "../src/backend.js";
+import type { BackendCore, BackendOptions, KeepRuns } from "../src/backend.js";
 import { normalizeKeep } from "../src/retention.js";
-import { createBackend, createRedis } from "./support.js";
+import {
+  createBackend as createTcpBackend,
+  createRedis,
+  createUpstashBackend,
+} from "./support.js";
 
 const newRun: CreateWorkflowRunParams = {
   workflowName: "wf",
@@ -93,8 +98,19 @@ describe("normalizeKeep", () => {
   });
 });
 
-describe("retention", () => {
+describe.each<[string, (redis: Redis, options: BackendOptions) => BackendCore]>(
+  [
+    ["ioredis", (redis, options) => createTcpBackend({ redis, ...options })],
+    ["Upstash REST", (_redis, options) => createUpstashBackend(options)],
+  ],
+)("retention (%s)", (_transport, make) => {
   const redis = createRedis();
+  const createBackend = (
+    options: BackendOptions & { redis?: Redis } = {},
+  ): BackendCore => {
+    const { redis: _ignored, ...rest } = options;
+    return make(redis, { namespaceId: randomUUID(), ...rest });
+  };
 
   afterAll(async () => {
     await redis.quit();
@@ -256,7 +272,7 @@ describe("retention", () => {
     // it completes, which is the documented cost of removeOnComplete: true
     const handle = await parent.run(null);
     const worker = client.newWorker({ concurrency: 2 });
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + 25_000;
     try {
       // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- the workflow function sets it
       while (result === undefined && Date.now() < deadline) {

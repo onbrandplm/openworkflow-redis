@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import { Redis as UpstashRedis } from "@upstash/redis";
 import { Redis } from "ioredis";
 import type { OpenWorkflow } from "openworkflow";
 import { isTerminalStatus } from "openworkflow/backend";
@@ -8,6 +9,8 @@ import type { Backend, StepAttempt, WorkflowRun } from "openworkflow/backend";
 import type { BackendOptions } from "../src/backend.js";
 import { BackendRedis } from "../src/ioredis/index.js";
 import type { BackendRedisOptions } from "../src/ioredis/index.js";
+import { BackendUpstash } from "../src/upstash/index.js";
+import type { BackendUpstashOptions } from "../src/upstash/index.js";
 
 /** Redis for the tests; `docker compose up -d` serves it on this port. */
 export const REDIS_URL = process.env["REDIS_URL"] ?? "redis://127.0.0.1:6399";
@@ -29,6 +32,34 @@ export function createBackend(
   overrides: Partial<BackendRedisOptions> & { redis: Redis },
 ): BackendRedis {
   return new BackendRedis({ namespaceId: randomUUID(), ...overrides });
+}
+
+/** The REST proxy in front of the test Redis (`docker compose up -d`). */
+export const UPSTASH_URL =
+  process.env["UPSTASH_URL"] ?? "http://127.0.0.1:8079";
+export const UPSTASH_TOKEN = process.env["UPSTASH_TOKEN"] ?? "local-token";
+
+/**
+ * Create an Upstash REST client for the test proxy.
+ * @returns @upstash/redis client
+ */
+export function createUpstashRedis(): UpstashRedis {
+  return new UpstashRedis({ url: UPSTASH_URL, token: UPSTASH_TOKEN });
+}
+
+/**
+ * Create an Upstash REST backend on its own namespace.
+ * @param overrides - Options to override
+ * @returns Backend
+ */
+export function createUpstashBackend(
+  overrides: Partial<BackendUpstashOptions> = {},
+): BackendUpstash {
+  return new BackendUpstash({
+    redis: createUpstashRedis(),
+    namespaceId: randomUUID(),
+    ...overrides,
+  });
 }
 
 /**

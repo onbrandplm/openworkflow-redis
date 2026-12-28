@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import type { Redis } from "ioredis";
 import { OpenWorkflow } from "openworkflow";
 import type {
   CreateWorkflowRunParams,
@@ -12,7 +13,8 @@ import type { BackendOptions } from "../src/backend.js";
 import type { RedisCommand, RedisExecutor } from "../src/executor.js";
 import { IoredisExecutor } from "../src/ioredis/executor.js";
 import { PayloadTooLargeError } from "../src/ioredis/index.js";
-import { createRedis, finish, history } from "./support.js";
+import { UpstashExecutor } from "../src/upstash/executor.js";
+import { createRedis, createUpstashRedis, finish, history } from "./support.js";
 
 const MAX = 1024;
 const big = (size: number): string => "é".repeat(size / 2);
@@ -49,9 +51,12 @@ async function claimed(
   return { run, workerId };
 }
 
-describe("oversized payloads", () => {
+describe.each<[string, (redis: Redis) => RedisExecutor]>([
+  ["ioredis", (redis) => new IoredisExecutor(redis)],
+  ["Upstash REST", () => new UpstashExecutor(createUpstashRedis())],
+])("oversized payloads (%s)", (_transport, makeExecutor) => {
   const redis = createRedis();
-  const inner = new IoredisExecutor(redis);
+  const inner = makeExecutor(redis);
 
   afterAll(async () => {
     await redis.quit();
