@@ -63,6 +63,7 @@ import {
   PayloadTooLargeError,
   REPLAY_MARKER,
   splitIntoParts,
+  wireLength,
 } from "./payload.js";
 import type { OversizedPolicy } from "./payload.js";
 import { normalizeKeep } from "./retention.js";
@@ -228,8 +229,9 @@ export class BackendCore implements Backend {
         replayAllowed: field === replayField,
       });
       if (encoded.kind === "inline") {
-        // inline values travel JSON-escaped inside the script argument
-        const size = byteLength(JSON.stringify(encoded.value));
+        // inline values travel JSON-escaped inside the script argument, and
+        // a REST request escapes that argument once more
+        const size = wireLength(encoded.value);
         inline.push({ field, json: encoded.value, size });
       } else if (encoded.kind === "chunks") {
         chunked.push({ field, parts: encoded.parts });
@@ -305,7 +307,7 @@ export class BackendCore implements Backend {
         const parts: Array<string> = [];
         for (let index = 0; index < count; index++) {
           const [part] = await this.executor.batch([
-            ["LINDEX", `${recordKey}:chunk:${field}`, index],
+            ["LINDEX", this.keys.chunk(recordKey, field), index],
           ]);
           if (typeof part !== "string") {
             if (missing === "throw") {

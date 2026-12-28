@@ -38,6 +38,12 @@ local function skey(id) return P .. ':step:' .. id end
 local function get_run(id) return hgetall(rkey(id)) end
 local function get_step(id) return hgetall(skey(id)) end
 
+-- Key of the list holding a record field's chunk parts. Chunks live in their
+-- own key space, so no record id can spell another record's chunk key.
+local function ckey(key, field)
+  return P .. ':chunk:' .. string.sub(key, #P + 2) .. ':' .. field
+end
+
 local function is_chunked(v)
   return type(v) == 'string' and string.sub(v, 1, 8) == '@chunks:'
 end
@@ -64,14 +70,14 @@ local function apply(key, rec, changes)
   local set, del = {}, {}
   for field, v in pairs(changes) do
     if is_chunked(rec[field]) then
-      redis.call('DEL', key .. ':chunk:' .. field)
+      redis.call('DEL', ckey(key, field))
     end
     if v == false then
       if rec[field] ~= nil then del[#del + 1] = field end
       rec[field] = nil
     else
       if type(v) == 'table' then
-        local chunk_key = key .. ':chunk:' .. field
+        local chunk_key = ckey(key, field)
         redis.call('RENAME', P .. ':stage:' .. v.upload, chunk_key)
         redis.call('PERSIST', chunk_key)
         v = '@chunks:' .. ms(tonumber(v.count))
@@ -89,7 +95,7 @@ end
 local function delete_record(key, rec)
   if rec then
     for field, v in pairs(rec) do
-      if is_chunked(v) then redis.call('DEL', key .. ':chunk:' .. field) end
+      if is_chunked(v) then redis.call('DEL', ckey(key, field)) end
     end
   end
   redis.call('DEL', key)

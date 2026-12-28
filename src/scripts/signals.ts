@@ -27,8 +27,8 @@ for _, step_id in ipairs(redis.call('SMEMBERS', P .. ':sigwait:' .. a.signal)) d
       if a.data then
         redis.call('HSET', dkey, 'data', a.data)
       elseif a.dataUpload then
-        redis.call('COPY', P .. ':stage:' .. a.dataUpload.upload, dkey .. ':chunk:data')
-        redis.call('PERSIST', dkey .. ':chunk:data')
+        redis.call('COPY', P .. ':stage:' .. a.dataUpload.upload, ckey(dkey, 'data'))
+        redis.call('PERSIST', ckey(dkey, 'data'))
         redis.call('HSET', dkey, 'data', '@chunks:' .. ms(tonumber(a.dataUpload.count)))
       end
       if not seen[step[3]] then

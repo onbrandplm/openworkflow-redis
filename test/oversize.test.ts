@@ -221,7 +221,7 @@ describe.each<[string, (redis: Redis) => RedisExecutor]>([
       expect(listed.data[0]?.output).toEqual(output);
       expect(listed.data[0]?.input).toEqual(input);
 
-      const chunkKeys = await redis.keys(`{ow:${namespaceId}}:*:chunk:*`);
+      const chunkKeys = await redis.keys(`{ow:${namespaceId}}:chunk:*`);
       expect(chunkKeys.length).toBe(4);
       for (const key of chunkKeys) {
         for (const part of await redis.lrange(key, 0, -1)) {
@@ -284,7 +284,7 @@ describe.each<[string, (redis: Redis) => RedisExecutor]>([
         context: null,
       });
       expect(
-        await redis.keys(`{ow:${namespaceId}}:step:${step.id}:chunk:*`),
+        await redis.keys(`{ow:${namespaceId}}:chunk:step:${step.id}:*`),
       ).toHaveLength(1);
       await backend.completeStepAttempt({
         workflowRunId: run.id,
@@ -311,7 +311,7 @@ describe.each<[string, (redis: Redis) => RedisExecutor]>([
       expect(rerun.status).toBe("pending");
       // the source's chunks are untouched by a rerun that copies nothing
       expect(
-        await redis.keys(`{ow:${namespaceId}}:step:${step.id}:chunk:*`),
+        await redis.keys(`{ow:${namespaceId}}:chunk:step:${step.id}:*`),
       ).toHaveLength(2);
     });
     test("a rerun copies the chunks of the steps it keeps", async () => {

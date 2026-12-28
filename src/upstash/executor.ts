@@ -12,6 +12,10 @@ import { SCRIPTS } from "../scripts/index.js";
 export class UpstashExecutor implements RedisExecutor {
   private readonly redis: Redis;
   private readonly shas = new Map<string, string>();
+  /** Scripts whose source is being sent right now. */
+  private readonly loading = new Map<string, Promise<unknown>>();
+  /** When each script's source was last sent. */
+  private readonly loadedAt = new Map<string, number>();
 
   constructor(redis: Redis) {
     this.redis = redis;
@@ -30,20 +34,23 @@ export class UpstashExecutor implements RedisExecutor {
       this.shas.set(name, sha);
     }
     const textArgs = args.map(String);
+    const started = performance.now();
     let reply: unknown;
     try {
       reply = await this.redis.evalsha(sha, keys, textArgs);
-    } catch {
-      // The script may not be cached on the server (first use, restart,
-      // SCRIPT FLUSH). Servers word that error differently, so ask instead
-      // of matching the message. If it is missing, send the source. If it is
-      // there, either another call loaded it in the meantime or the script
-      // itself failed: run it once more and let that outcome stand. Scripts
-      // check everything before their first write, so a failing one fails
-      // the same way again without changing anything.
-      reply = (await this.isCached(sha))
-        ? await this.redis.evalsha(sha, keys, textArgs)
-        : await this.redis.eval(script.lua, keys, textArgs);
+    } catch (error) {
+      // Only a call that could not have run is sent again. One whose
+      // response was lost may have done its work, and repeating a claim
+      // would lease runs that nobody then executes.
+      if (await this.missedCache(sha, started, error)) {
+        reply = await this.load(sha, () =>
+          this.redis.eval(script.lua, keys, textArgs),
+        );
+      } else if (this.loadedSince(sha, started)) {
+        reply = await this.redis.evalsha(sha, keys, textArgs);
+      } else {
+        throw error;
+      }
     }
     // the client deserializes replies unless told not to; accept both
     return typeof reply === "string"
@@ -51,13 +58,52 @@ export class UpstashExecutor implements RedisExecutor {
       : (reply ?? null);
   }
 
-  private async isCached(sha: string): Promise<boolean> {
+  /**
+   * Whether a failed EVALSHA failed because the script is not on the server
+   * (first use, restart, SCRIPT FLUSH). Servers and proxies word that error
+   * differently, so when the message does not say, ask the server.
+   */
+  private async missedCache(
+    sha: string,
+    started: number,
+    error: unknown,
+  ): Promise<boolean> {
+    if (error instanceof Error && error.message.includes("NOSCRIPT")) {
+      return true;
+    }
+    // another call is loading it, or loaded it while this one was in flight
+    const loading = this.loading.get(sha);
+    if (loading) {
+      await loading.catch(ignore);
+      return false;
+    }
+    if (this.loadedSince(sha, started)) return false;
     const [cached] = await this.redis.exec<Array<number>>([
       "SCRIPT",
       "EXISTS",
       sha,
     ]);
-    return Number(cached) === 1;
+    return Number(cached) !== 1;
+  }
+
+  /** Whether a load of this script finished after the given moment. */
+  private loadedSince(sha: string, moment: number): boolean {
+    return (this.loadedAt.get(sha) ?? -1) >= moment;
+  }
+
+  /** Send the script source, and let concurrent calls know it is on its way. */
+  private async load(
+    sha: string,
+    send: () => Promise<unknown>,
+  ): Promise<unknown> {
+    const sending = send();
+    this.loading.set(sha, sending);
+    try {
+      return await sending;
+    } finally {
+      this.loading.delete(sha);
+      this.loadedAt.set(sha, performance.now());
+    }
   }
 
   async batch(commands: Array<RedisCommand>): Promise<Array<unknown>> {
@@ -73,4 +119,8 @@ export class UpstashExecutor implements RedisExecutor {
   async close(): Promise<void> {
     // HTTP: nothing to release
   }
+}
+
+function ignore(): void {
+  // the call that sent the source reports its own failure
 }

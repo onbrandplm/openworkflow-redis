@@ -3,6 +3,8 @@ export interface Keys {
   /** The hash tag itself; scripts build their keys from it. */
   readonly p: string;
   run(id: string): string;
+  /** Key of the list holding a record field's chunk parts. */
+  chunk: (recordKey: string, field: string) => string;
   runChunk(id: string, field: string): string;
   readonly runsAll: string;
   runsStatus(status: string): string;
@@ -45,10 +47,15 @@ export function keys(prefix: string, namespaceId: string): Keys {
     );
   }
   const p = `{${prefix}:${namespaceId}}`;
+  // chunks live in their own key space, so no record id can spell another
+  // record's chunk key
+  const chunk = (recordKey: string, field: string): string =>
+    `${p}:chunk:${recordKey.slice(p.length + 1)}:${field}`;
   return {
     p,
     run: (id) => `${p}:run:${id}`,
-    runChunk: (id, field) => `${p}:run:${id}:chunk:${field}`,
+    chunk,
+    runChunk: (id, field) => chunk(`${p}:run:${id}`, field),
     runsAll: `${p}:runs:all`,
     runsStatus: (status) => `${p}:runs:status:${status}`,
     runsWorkflow: (workflowName) => `${p}:runs:wf:${workflowName}`,
@@ -60,14 +67,14 @@ export function keys(prefix: string, namespaceId: string): Keys {
     idem: (workflowName, key) =>
       `${p}:idem:${String(workflowName.length)}:${workflowName}:${key}`,
     step: (id) => `${p}:step:${id}`,
-    stepChunk: (id, field) => `${p}:step:${id}:chunk:${field}`,
+    stepChunk: (id, field) => chunk(`${p}:step:${id}`, field),
     steps: (runId) => `${p}:steps:${runId}`,
     sched: (id) => `${p}:sched:${id}`,
     schedsAll: `${p}:scheds:all`,
     schedsDue: `${p}:scheds:due`,
     signalDelivery: (stepAttemptId) => `${p}:sigdel:${stepAttemptId}`,
     signalDeliveryChunk: (stepAttemptId) =>
-      `${p}:sigdel:${stepAttemptId}:chunk:data`,
+      chunk(`${p}:sigdel:${stepAttemptId}`, "data"),
     stage: (uploadId) => `${p}:stage:${uploadId}`,
     wake: `${p}:wake`,
   };

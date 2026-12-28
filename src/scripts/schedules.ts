@@ -125,7 +125,7 @@ for _, item in ipairs(a.items) do
     if schedule.input then
       redis.call('HSET', rkey(item.runId), 'input', schedule.input)
       if is_chunked(schedule.input) then
-        redis.call('COPY', key .. ':chunk:input', rkey(item.runId) .. ':chunk:input')
+        redis.call('COPY', ckey(key, 'input'), ckey(rkey(item.runId), 'input'))
       end
     end
     count = count + 1
@@ -156,7 +156,7 @@ if a.stepIndex then
       redis.call('HSET', skey(new_id), 'id', new_id, 'workflowRunId', run.id)
       for field, v in pairs(step) do
         if is_chunked(v) then
-          redis.call('COPY', source_key .. ':chunk:' .. field, skey(new_id) .. ':chunk:' .. field)
+          redis.call('COPY', ckey(source_key, field), ckey(skey(new_id), field))
         end
       end
       step.id = new_id

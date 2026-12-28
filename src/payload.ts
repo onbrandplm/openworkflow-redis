@@ -149,6 +149,8 @@ export function decodePayload(
 
 /**
  * Encode an error so it always fits: drop the stack, then cut the message.
+ * The size is measured as a REST request carries it (see `wireLength`), so
+ * quotes and backslashes count with their escapes.
  * A failure must be recordable, so this is the one payload that is truncated
  * instead of rejected.
  * @param error - Serialized error
@@ -159,36 +161,51 @@ export function encodeError(
   error: Readonly<SerializedError>,
   maxPayloadBytes: number,
 ): string {
+  const fits = (encoded: string): boolean =>
+    wireLength(encoded) <= maxPayloadBytes;
+
   const full = JSON.stringify(error);
-  if (byteLength(full) <= maxPayloadBytes) return full;
+  if (fits(full)) return full;
 
   const { stack: _stack, ...withoutStack } = error;
   const slim = JSON.stringify(withoutStack);
-  if (byteLength(slim) <= maxPayloadBytes) return slim;
+  if (fits(slim)) return slim;
 
   // extra fields (cause, details) can be over the limit on their own
   const { name, message: original } = error;
   const minimal = JSON.stringify(
     name === undefined ? { message: original } : { name, message: original },
   );
-  if (byteLength(minimal) <= maxPayloadBytes) return minimal;
+  if (fits(minimal)) return minimal;
 
   // keep a shortened name if there is room for it, otherwise only a message
   let core: { name?: string } =
     name === undefined ? {} : { name: clip(name, MAX_ERROR_NAME_LENGTH) };
-  let empty = JSON.stringify({ ...core, message: TRUNCATED_SUFFIX });
-  if (byteLength(empty) > maxPayloadBytes) {
-    core = {};
-    empty = JSON.stringify({ message: TRUNCATED_SUFFIX });
+  if (!fits(JSON.stringify({ ...core, message: TRUNCATED_SUFFIX }))) core = {};
+
+  // the longest prefix of the message that still fits
+  const characters = [...original];
+  const cut = (length: number): string =>
+    JSON.stringify({
+      ...core,
+      message: characters.slice(0, length).join("") + TRUNCATED_SUFFIX,
+    });
+  let low = 0;
+  let high = characters.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(cut(middle))) low = middle;
+    else high = middle - 1;
   }
-  // every character can take up to 6 bytes once JSON-escaped (\uXXXX)
-  let budget = Math.max(0, maxPayloadBytes - byteLength(empty));
-  let message = "";
-  for (const character of error.message) {
-    const size = byteLength(JSON.stringify(character)) - 2;
-    if (size > budget) break;
-    message += character;
-    budget -= size;
-  }
-  return JSON.stringify({ ...core, message: message + TRUNCATED_SUFFIX });
+  return cut(low);
+}
+
+/**
+ * Bytes a stored text takes inside a REST request: once escaped into the
+ * script argument, and again into the request body.
+ * @param text - Text as stored
+ * @returns Bytes on the wire
+ */
+export function wireLength(text: string): number {
+  return byteLength(JSON.stringify(JSON.stringify(text)));
 }

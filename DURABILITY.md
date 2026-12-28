@@ -168,9 +168,10 @@ difference.
 - **Not verified against Upstash.** The REST transport was tested against a
   local REST proxy in front of Redis 7. Behaviour on Upstash's service,
   including `TIME` and `PUBLISH` inside scripts and how a missing script is
-  reported, has not been tested. When `EVALSHA` fails for any reason, the
-  transport asks whether the script is loaded and sends `EVAL` if it is not,
-  at the cost of two extra requests when it happens.
+  reported, has not been tested. When `EVALSHA` fails without saying why,
+  the transport asks whether the script is loaded and sends the source if it
+  is not, at the cost of two extra requests. A failed call whose script is
+  loaded is not sent again, because it may already have run.
 - **Durability** on a hosted service is whatever that service provides. Read
   its documentation with the sections above in mind.
 

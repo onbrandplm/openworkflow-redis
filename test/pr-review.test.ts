@@ -4,8 +4,10 @@ import type { Redis as UpstashRedis } from "@upstash/redis";
 import type { CreateWorkflowRunParams } from "openworkflow/backend";
 import { afterAll, describe, expect, test, vi } from "vitest";
 
+import { BackendCore } from "../src/backend.js";
 import { ClaimBatcher } from "../src/claim.js";
 import type { ClaimManyResult } from "../src/claim.js";
+import type { RedisExecutor } from "../src/executor.js";
 import { IoredisExecutor } from "../src/ioredis/executor.js";
 import { keys } from "../src/keys.js";
 import {
@@ -13,6 +15,7 @@ import {
   encodeError,
   PayloadTooLargeError,
   splitIntoParts,
+  wireLength,
 } from "../src/payload.js";
 import { UpstashExecutor } from "../src/upstash/executor.js";
 import { createBackend, createRedis, history } from "./support.js";
@@ -292,25 +295,131 @@ describe("pull request review", () => {
     expect(parts.map((part) => part.slice(1)).join("")).toBe(text);
   });
 
-  test("a script loaded by a concurrent call is run, not reported as an error", async () => {
-    // both calls miss the cache; by the time this one asks, the other has
-    // loaded the script
-    let evalshaCalls = 0;
+  test("concurrent calls that both miss the script cache both succeed", async () => {
+    let cached = false;
+    let sources = 0;
+    const fake = {
+      evalsha: async () => {
+        const wasCached = cached;
+        await sleep(5);
+        if (!wasCached) throw new Error("upstream returned an empty body");
+        return '{"ok":true}';
+      },
+      eval: async () => {
+        sources++;
+        await sleep(5);
+        cached = true;
+        return '{"ok":true}';
+      },
+      exec: async () => {
+        await sleep(5);
+        return [cached ? 1 : 0];
+      },
+    };
+    // safety: the executor uses only these three methods.
+    const executor = new UpstashExecutor(fake as unknown as UpstashRedis);
+    const call = (): Promise<unknown> =>
+      executor.run("owNow", ["{ow:x}"], ["{}", "{}"]);
+    expect(await Promise.all([call(), call(), call()])).toEqual([
+      { ok: true },
+      { ok: true },
+      { ok: true },
+    ]);
+    expect(sources).toBeGreaterThanOrEqual(1);
+  });
+
+  test("a failed call whose script is cached is not run a second time", async () => {
+    // the response may have been lost after the script ran: running it again
+    // could, for a claim, lease a second batch of runs
+    let executions = 0;
     const fake = {
       evalsha: () => {
-        evalshaCalls++;
-        return evalshaCalls === 1
-          ? Promise.reject(new Error("upstream returned an empty body"))
-          : Promise.resolve('{"ok":true}');
+        executions++;
+        return Promise.reject(new Error("socket hang up"));
       },
-      eval: () => Promise.reject(new Error("should not send the source")),
+      eval: () => {
+        executions++;
+        return Promise.resolve('{"ok":true}');
+      },
       exec: () => Promise.resolve([1]),
     };
     // safety: the executor uses only these three methods.
     const executor = new UpstashExecutor(fake as unknown as UpstashRedis);
-    expect(await executor.run("owNow", ["{ow:x}"], ["{}", "{}"])).toEqual({
-      ok: true,
+    await expect(
+      executor.run("owNow", ["{ow:x}"], ["{}", "{}"]),
+    ).rejects.toThrow("socket hang up");
+    expect(executions).toBe(1);
+  });
+
+  test("a schedule id that looks like another schedule's chunk key does not collide", async () => {
+    const backend = createBackend({
+      redis,
+      maxPayloadBytes: 128,
+      oversizedPayload: "chunk",
     });
-    expect(evalshaCalls).toBe(2);
+    const big = { text: "x".repeat(600) };
+    const schedule = { workflowName: "wf", cron: "* * * * *", timezone: "UTC" };
+    await backend.upsertWorkflowSchedule({
+      ...schedule,
+      id: "daily:chunk:input",
+      input: { small: true },
+    });
+    await backend.upsertWorkflowSchedule({
+      ...schedule,
+      id: "daily",
+      input: big,
+    });
+    expect(
+      (
+        await backend.getWorkflowSchedule({
+          workflowScheduleId: "daily:chunk:input",
+        })
+      )?.input,
+    ).toEqual({ small: true });
+    expect(
+      (await backend.getWorkflowSchedule({ workflowScheduleId: "daily" }))
+        ?.input,
+    ).toEqual(big);
+    await backend.stop();
+  });
+
+  test("chunk mode counts the escaping a REST request adds to inline fields", async () => {
+    const inner = new IoredisExecutor(redis);
+    let largest = 0;
+    const measuring: RedisExecutor = {
+      run: async (name, keyNames, args) => {
+        // a REST request carries the script argument as a JSON string
+        largest = Math.max(largest, byteLength(JSON.stringify(args[0])));
+        return await inner.run(name, keyNames, args);
+      },
+      batch: (commands) => inner.batch(commands),
+      close: () => inner.close(),
+    };
+    const backend = new BackendCore(measuring, {
+      namespaceId: randomUUID(),
+      maxPayloadBytes: 1024,
+      oversizedPayload: "chunk",
+    });
+    // 402 bytes as JSON text and 802 inside the script argument, but about
+    // 1600 in a REST request body
+    const input = '"'.repeat(200);
+    const run = await backend.createWorkflowRun({ ...newRun, input });
+    expect(largest).toBeLessThanOrEqual(1024 + 512);
+    expect(
+      (await backend.getWorkflowRun({ workflowRunId: run.id }))?.input,
+    ).toBe(input);
+    await backend.stop();
+  });
+
+  test("a truncated error fits the limit as a REST request carries it", () => {
+    const encoded = encodeError({ message: "\\".repeat(3000) }, 1024);
+    expect(wireLength(encoded)).toBeLessThanOrEqual(1024);
+    expect(JSON.parse(encoded)).toMatchObject({
+      message: expect.stringContaining("[truncated]") as unknown,
+    });
+    // the smallest allowed limit still holds the fallback
+    expect(
+      wireLength(encodeError({ name: "E", message: "m".repeat(500) }, 64)),
+    ).toBeLessThanOrEqual(64);
   });
 });
