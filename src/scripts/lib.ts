@@ -132,7 +132,8 @@ local function update_run(id, run, changes, now)
   index_run(id, old_status, run)
   if TERMINAL[run.status] then
     if not TERMINAL[old_status] then on_finish(id, run, now) end
-  elseif run.availableAt and not run.workerId and tonumber(run.availableAt) <= now then
+  elseif run.availableAt and not run.workerId then
+    -- also for a later due time: waiting claims recompute how long to wait
     wake()
   end
 end
@@ -215,7 +216,7 @@ local function insert_run(r, now, dedupe, idem_period_ms, idem_cutoff)
       run.parentRunId = parent_step
     end
   end
-  if tonumber(run.availableAt) <= now then wake() end
+  wake()
   return run
 end
 

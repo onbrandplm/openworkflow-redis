@@ -5,8 +5,9 @@ runs, step attempts, signals and schedules in Redis instead of PostgreSQL or
 SQLite, over either of two transports:
 
 - `openworkflow-redis/ioredis`: TCP, for workers and any long-running Node
-  process. Works with a single Redis, Redis Cluster, and hosted Redis that
-  accepts TCP connections (Upstash included).
+  process. Works with a single Redis and hosted Redis that accepts TCP
+  connections (Upstash included). Designed for Redis Cluster, but not tested
+  against one.
 - `openworkflow-redis/upstash`: the Upstash REST API, for starting runs,
   sending signals and reading results from edge and serverless code.
 
@@ -81,7 +82,7 @@ const handle = await ow.runWorkflow(greet, { name: "edge" });
 | --------------------------------------- | ---------------------------- | ----------------------------------------------- |
 | Connection                              | TCP, persistent              | HTTPS request per call                          |
 | Runs in Cloudflare Workers, Vercel Edge | No                           | Yes                                             |
-| Works with                              | Any Redis 6.2+, Cluster      | Upstash                                         |
+| Works with                              | Any Redis 6.2+               | Upstash                                         |
 | Latency per call                        | Lowest                       | One HTTPS round trip                            |
 | `claimWaitMs` (wait instead of poll)    | Yes                          | No                                              |
 | Eviction policy check on first use      | Yes                          | No                                              |
@@ -212,9 +213,10 @@ new BackendRedis({
   canceled runs. `false` or leaving the option out keeps everything.
 - Removing a run removes its step attempts, signal deliveries, chunks,
   idempotency key and index entries.
-- A child run is not removed on its own. It goes when its parent run goes,
-  because the parent reads the child's result. (A child whose parent lives in
-  another namespace is treated as a top-level run.)
+- A finished child run is not removed on its own. It goes when its parent run
+  goes, because the parent reads the child's result. A child that is still
+  executing when its parent is removed carries on, and is then treated as a
+  top-level run. So is a child whose parent lives in another namespace.
 - Counts are enforced when a run finishes. Ages are enforced when a run
   finishes and whenever any worker polls for work.
 - The options belong to the backend instance, not the database. Give every
@@ -264,7 +266,9 @@ change.
 ## Performance
 
 `npm run bench` runs one-step workflows through a real worker. On an Apple M6
-laptop, Redis 7.4 in Docker Desktop with `appendonly yes`, one worker process:
+laptop, Redis 7.4 in Docker Desktop with `appendonly yes`, one worker process.
+"Calls per run" counts every script call the server saw, including the
+benchmark's own progress checks, so it is an upper bound:
 
 | Transport                  | Concurrency | Time per run, claim to completion (p50 / p95) | Throughput  | Calls per run |
 | -------------------------- | ----------- | --------------------------------------------- | ----------- | ------------- |

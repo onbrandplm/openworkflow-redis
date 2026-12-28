@@ -49,14 +49,24 @@ export class IoredisExecutor implements RedisExecutor {
     );
   }
 
+  private get keyPrefix(): string {
+    return this.redis.options.keyPrefix ?? "";
+  }
+
   async listenForWake(
     channel: string,
     readyTimeoutMs: number,
-  ): Promise<WakeWait> {
-    if (this.closed) return noWait;
+  ): Promise<WakeWait | null> {
+    if (this.closed) return null;
     if (!this.subscriber) {
       this.subscriber = this.redis.duplicate();
-      this.subscriber.on("message", (from: string) => {
+      // Scripts publish on a channel built from KEYS[1], which carries the
+      // client's keyPrefix; ioredis does not add it to channel names.
+      const prefix = this.keyPrefix;
+      this.subscriber.on("message", (prefixed: string) => {
+        const from = prefixed.startsWith(prefix)
+          ? prefixed.slice(prefix.length)
+          : prefixed;
         this.heard.set(from, (this.heard.get(from) ?? 0) + 1);
         this.release(from);
       });
@@ -66,7 +76,7 @@ export class IoredisExecutor implements RedisExecutor {
     }
     let subscribed = this.subscriptions.get(channel);
     if (!subscribed) {
-      subscribed = this.subscriber.subscribe(channel).then(
+      subscribed = this.subscriber.subscribe(this.keyPrefix + channel).then(
         () => true,
         () => {
           this.subscriptions.delete(channel);
@@ -84,7 +94,7 @@ export class IoredisExecutor implements RedisExecutor {
         setTimeout(resolve, readyTimeoutMs, false).unref();
       }),
     ]);
-    if (!ready || this.closed) return noWait;
+    if (!ready || this.closed) return null;
 
     const heardBefore = this.heard.get(channel) ?? 0;
     return (timeoutMs) =>
@@ -121,8 +131,6 @@ export class IoredisExecutor implements RedisExecutor {
     subscriber?.disconnect();
   }
 }
-
-const noWait: WakeWait = () => Promise.resolve();
 
 function ignore(): void {
   // handled elsewhere

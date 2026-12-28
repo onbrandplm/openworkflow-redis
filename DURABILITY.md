@@ -139,11 +139,14 @@ difference.
   Use small pages when payloads are large.
 - `"replay"` mode re-executes the step function on every resume, and its side
   effects with it. Replayed attempts do not appear in step listings or the
-  dashboard.
+  dashboard, so nothing shows that a replay happened, and a run cannot be
+  rerun from a replayed step.
 - Oversized errors are truncated instead of rejected, so a failure can always
   be recorded. The stored error may lack its stack or extra fields.
 - In `"chunk"` mode, a run removed by retention in the same call that finished
-  it returns `null` for its chunked fields other than the output.
+  it returns `null` for its chunked fields other than the output. If its
+  `config` was chunked, that call throws after the run was completed and
+  removed.
 
 ## Upstash and other hosted Redis
 
@@ -153,7 +156,8 @@ difference.
   [Upstash's documentation](https://upstash.com/docs/redis) and
   [pricing](https://upstash.com/pricing) for current figures.
 - **Per-command billing.** Every script call is billed. A one-step run costs
-  about 4.5 calls. An idle worker measured here made 2.2 calls a second, about
+  at most 4.5 calls (the measurement includes the benchmark's own progress
+  checks). An idle worker measured here made 2.2 calls a second, about
   190,000 a day, and 1.4 a second (about 121,000 a day) with `claimWaitMs`.
   These are per worker process.
 - **REST latency.** Each call over REST is an HTTPS round trip. A run makes
@@ -163,8 +167,9 @@ difference.
 - **Not verified against Upstash.** The REST transport was tested against a
   local REST proxy in front of Redis 7. Behaviour on Upstash's service,
   including `TIME` and `PUBLISH` inside scripts and how a missing script is
-  reported, has not been tested. The transport falls back from `EVALSHA` to
-  `EVAL` on any failure, at the cost of two extra requests when it happens.
+  reported, has not been tested. When `EVALSHA` fails for any reason, the
+  transport asks whether the script is loaded and sends `EVAL` if it is not,
+  at the cost of two extra requests when it happens.
 - **Durability** on a hosted service is whatever that service provides. Read
   its documentation with the sections above in mind.
 

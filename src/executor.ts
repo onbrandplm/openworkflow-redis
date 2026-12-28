@@ -25,7 +25,10 @@ export interface RedisExecutor {
    * If the subscription is not up within `readyTimeoutMs`, the wait function
    * returned does not wait at all. Absent when the transport cannot wait.
    */
-  listenForWake?(channel: string, readyTimeoutMs: number): Promise<WakeWait>;
+  listenForWake?(
+    channel: string,
+    readyTimeoutMs: number,
+  ): Promise<WakeWait | null>;
   /** Release anything the executor opened itself; never the caller's client. */
   close(): Promise<void>;
 }

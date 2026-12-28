@@ -66,7 +66,8 @@ end
 after_claim(now)
 
 local reply = { runs = claimed, n = #claimed, now = now }
-for _, queue in ipairs({ P .. ':claim:pending', P .. ':claim:running' }) do
+-- the next moment a claim could find work, or a deadline has to be enforced
+for _, queue in ipairs({ P .. ':claim:pending', P .. ':claim:running', P .. ':runs:deadline' }) do
   local head = redis.call('ZRANGE', queue, 0, 0, 'WITHSCORES')
   if #head > 0 then
     local score = tonumber(head[2])

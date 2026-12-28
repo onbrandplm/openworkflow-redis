@@ -26,8 +26,11 @@ export interface ClaimWait {
    */
   listen: (
     readyTimeoutMs: number,
-  ) => Promise<(timeoutMs: number) => Promise<void>>;
+  ) => Promise<((timeoutMs: number) => Promise<void>) | null>;
 }
+
+/** Shortest wait between two claims of one waiting slot. */
+const MIN_WAIT_MS = 5;
 
 type ClaimMany = (requests: Array<ClaimRequest>) => Promise<ClaimManyResult>;
 
@@ -88,18 +91,33 @@ export class ClaimBatcher {
   private async send(group: Array<Pending>): Promise<void> {
     try {
       const requests = group.map((pending) => pending.request);
-      // listen before claiming, so a wake-up between the claim and the wait
-      // is not missed
-      const waitForWake = this.wait
-        ? await this.wait.listen(this.wait.waitMs)
-        : null;
-      let { runs, nextAvailableAt, now } = await this.claimMany(requests);
-      if (runs.length === 0 && this.wait && waitForWake && !this.stopped) {
-        // wake for new work, or when the next delayed run or lease is due
+      const leaseMs = requests[0]?.leaseDurationMs ?? 0;
+      const waitMs = this.wait?.waitMs ?? 0;
+      const started = performance.now();
+      let runs: Array<WorkflowRun> = [];
+      for (;;) {
+        const remaining = waitMs - (performance.now() - started);
+        // listen before claiming, so a wake-up between the claim and the
+        // wait is not missed
+        const waitForWake =
+          this.wait && remaining > 0 && !this.stopped
+            ? await this.wait.listen(remaining)
+            : null;
+        const claimed = await this.claimMany(requests);
+        runs = claimed.runs;
+        if (runs.length > 0 || !waitForWake || this.stopped) break;
+        // Wake for a change in the queue, or when the next delayed run,
+        // lease or deadline is due. A lease taken by another worker during
+        // this wait cannot expire sooner than one lease duration from now.
         const untilDue =
-          nextAvailableAt === null ? this.wait.waitMs : nextAvailableAt - now;
-        await waitForWake(Math.max(1, Math.min(this.wait.waitMs, untilDue)));
-        if (!this.stopped) ({ runs } = await this.claimMany(requests));
+          claimed.nextAvailableAt === null
+            ? remaining
+            : claimed.nextAvailableAt - claimed.now;
+        await waitForWake(
+          Math.max(MIN_WAIT_MS, Math.min(remaining, untilDue, leaseMs)),
+        );
+        // stopping does not claim again
+        if (this.stopped) break;
       }
       const byWorker = new Map(runs.map((run) => [run.workerId, run]));
       for (const pending of group) {

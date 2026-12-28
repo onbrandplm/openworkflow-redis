@@ -104,6 +104,15 @@ const STAGE_TTL_SECONDS = 3600;
 
 const DEFAULT_MAX_PAYLOAD_BYTES = 1_048_576;
 
+/** Hash fields that hold a payload, and so can hold a chunk or replay marker. */
+const PAYLOAD_FIELDS: ReadonlySet<string> = new Set([
+  "config",
+  "context",
+  "data",
+  "input",
+  "output",
+]);
+
 /** The Redis backend, independent of transport. */
 export class BackendCore implements Backend {
   protected readonly executor: RedisExecutor;
@@ -274,6 +283,8 @@ export class BackendCore implements Backend {
   ): Promise<Row> {
     let resolved = row;
     for (const [field, value] of Object.entries(row)) {
+      // names, keys and ids can hold any text, including a marker's
+      if (!PAYLOAD_FIELDS.has(field)) continue;
       if (value === REPLAY_MARKER) {
         const { [field]: _dropped, ...rest } = resolved;
         resolved = rest;
@@ -486,8 +497,17 @@ export class BackendCore implements Backend {
     const claimed = Array.isArray(reply.runs)
       ? (reply.runs as Array<{ run: Row }>)
       : [];
+    // one unreadable run must not strand the others claimed with it
+    const hydrated = await Promise.allSettled(
+      claimed.map(({ run }) => this.toRun(run)),
+    );
+    const runs = hydrated.flatMap((result) =>
+      result.status === "fulfilled" ? [result.value] : [],
+    );
+    const failure = hydrated.find((result) => result.status === "rejected");
+    if (failure && runs.length === 0) throw failure.reason;
     return {
-      runs: await Promise.all(claimed.map(({ run }) => this.toRun(run))),
+      runs,
       nextAvailableAt: reply.nextAvailableAt ?? null,
       now: reply.now,
     };

@@ -15,12 +15,18 @@ local function remove_step(step_id)
   delete_record(skey(step_id), step)
 end
 
--- Remove a run with its children, step attempts, signal deliveries, chunks
+-- Remove a run with its finished children, step attempts, signal deliveries, chunks
 -- and index entries.
 local function remove_run(id)
   local run = get_run(id)
   for _, child in ipairs(redis.call('SMEMBERS', P .. ':run:' .. id .. ':children')) do
-    remove_run(child)
+    local status = redis.call('HGET', rkey(child), 'status')
+    if status and not TERMINAL[status] then
+      -- still executing: it carries on as a top-level run
+      redis.call('HDEL', rkey(child), 'parentRunId')
+    else
+      remove_run(child)
+    end
   end
   for _, member in ipairs(redis.call('ZRANGE', P .. ':steps:' .. id, 0, -1)) do
     remove_step(string.sub(member, 12))
