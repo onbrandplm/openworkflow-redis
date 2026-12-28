@@ -1,3 +1,4 @@
+import { LEASE_SCRIPTS } from "./lease.js";
 import { LIB } from "./lib.js";
 import { RUN_SCRIPTS } from "./runs.js";
 
@@ -10,6 +11,7 @@ export interface ScriptDefinition {
 const sources: Record<string, string> = {
   owNow: `return cjson.encode(now_ms())`,
   ...RUN_SCRIPTS,
+  ...LEASE_SCRIPTS,
 };
 
 /** Every script by name, with the shared library prepended. */

@@ -1,7 +1,9 @@
+import { ClaimBatcher } from "./claim.js";
+import type { ClaimManyResult, ClaimRequest } from "./claim.js";
 import type { RedisExecutor } from "./executor.js";
 import { keys } from "./keys.js";
 import type { Keys } from "./keys.js";
-import { encodePayload } from "./payload.js";
+import { encodeError, encodePayload } from "./payload.js";
 import type { OversizedPolicy } from "./payload.js";
 import {
   asRow,
@@ -14,10 +16,14 @@ import type { Row } from "./rows.js";
 import { randomUUID } from "node:crypto";
 import {
   buildPaginatedResponse,
+  computeFailedWorkflowRunUpdate,
   decodeListCursor,
   DEFAULT_NAMESPACE_ID,
   DEFAULT_PAGINATION_PAGE_SIZE,
   DEFAULT_RUN_IDEMPOTENCY_PERIOD_MS,
+  isTerminalStatus,
+  requireRow,
+  resolveCancelWorkflowRunConflict,
   toWorkflowRunCounts,
 } from "openworkflow/backend";
 import type {
@@ -43,6 +49,7 @@ import type {
   RerunWorkflowRunParams,
   RescheduleWorkflowRunAfterFailedStepAttemptParams,
   SendSignalParams,
+  SerializedError,
   SendSignalResult,
   SetStepAttemptChildWorkflowRunParams,
   SleepWorkflowRunParams,
@@ -85,11 +92,15 @@ export class BackendCore implements Backend {
   protected readonly keys: Keys;
   protected readonly maxPayloadBytes: number;
   protected readonly oversizedPayload: OversizedPolicy;
+  protected readonly keyPrefix: string;
+  protected readonly claims: ClaimBatcher;
 
   constructor(executor: RedisExecutor, options: BackendOptions) {
     this.executor = executor;
     this.namespaceId = options.namespaceId ?? DEFAULT_NAMESPACE_ID;
-    this.keys = keys(options.keyPrefix ?? "ow", this.namespaceId);
+    this.keyPrefix = options.keyPrefix ?? "ow";
+    this.keys = keys(this.keyPrefix, this.namespaceId);
+    this.claims = new ClaimBatcher((requests) => this.claimMany(requests));
     this.maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
     this.oversizedPayload = options.oversizedPayload ?? "error";
   }
@@ -125,6 +136,15 @@ export class BackendCore implements Backend {
     });
     if (encoded.kind !== "inline") throw new Error("unreachable");
     return encoded.value;
+  }
+
+  /**
+   * Encode an error; errors over the limit are truncated, never rejected.
+   * @param error - Serialized error
+   * @returns JSON text within the limit
+   */
+  protected encodeError(error: Readonly<SerializedError>): string {
+    return encodeError(error, this.maxPayloadBytes);
   }
 
   // oxlint-disable-next-line typescript/require-await -- chunk reads will await
@@ -240,46 +260,183 @@ export class BackendCore implements Backend {
     return notImplemented();
   }
 
-  claimWorkflowRun(
-    _params: Readonly<ClaimWorkflowRunParams>,
+  async claimWorkflowRun(
+    params: Readonly<ClaimWorkflowRunParams>,
   ): Promise<WorkflowRun | null> {
-    return notImplemented();
+    return await this.claims.claim({
+      workerId: params.workerId,
+      leaseDurationMs: params.leaseDurationMs,
+    });
   }
 
-  extendWorkflowRunLease(
-    _params: Readonly<ExtendWorkflowRunLeaseParams>,
-  ): Promise<WorkflowRun> {
-    return notImplemented();
+  /**
+   * Claim up to one run per request with a single command.
+   * @param requests - Worker slots asking for a run, all with one lease duration
+   * @returns Claimed runs and when the next one becomes available
+   */
+  protected async claimMany(
+    requests: ReadonlyArray<ClaimRequest>,
+  ): Promise<ClaimManyResult> {
+    // safety: owClaimRuns replies with this shape.
+    const reply = (await this.call("owClaimRuns", {
+      workerIds: requests.map((request) => request.workerId),
+      leaseMs: requests[0]?.leaseDurationMs ?? 0,
+    })) as { runs?: unknown; nextAvailableAt?: number };
+    // cjson encodes an empty table as an object
+    const claimed = Array.isArray(reply.runs)
+      ? (reply.runs as Array<{ run: Row }>)
+      : [];
+    return {
+      runs: await Promise.all(claimed.map(({ run }) => this.toRun(run))),
+      nextAvailableAt: reply.nextAvailableAt ?? null,
+    };
   }
 
-  sleepWorkflowRun(
-    _params: Readonly<SleepWorkflowRunParams>,
+  /**
+   * Turn the reply of a worker-owned transition into a run.
+   * @param reply - Script reply; null when the worker no longer owns the run
+   * @param operation - What was attempted, for the error
+   * @returns The updated run
+   */
+  private async ownedRun(
+    reply: unknown,
+    operation: string,
   ): Promise<WorkflowRun> {
-    return notImplemented();
+    const row = asRow(reply);
+    requireRow(row, operation);
+    const run = await this.toRun(row);
+    await this.wakeParentElsewhere(run);
+    return run;
   }
 
-  completeWorkflowRun(
-    _params: Readonly<CompleteWorkflowRunParams>,
-  ): Promise<WorkflowRun> {
-    return notImplemented();
+  /**
+   * A finished child whose parent lives in another namespace cannot be woken
+   * by the child's own script (other hash slot), so do it as a second call.
+   * @param run - Run that may just have finished
+   */
+  private async wakeParentElsewhere(run: Readonly<WorkflowRun>): Promise<void> {
+    if (
+      !isTerminalStatus(run.status) ||
+      !run.parentStepAttemptId ||
+      !run.parentStepAttemptNamespaceId ||
+      run.parentStepAttemptNamespaceId === this.namespaceId
+    ) {
+      return;
+    }
+    const parentKeys = keys(this.keyPrefix, run.parentStepAttemptNamespaceId);
+    await this.executor.run(
+      "owWakeParent",
+      [parentKeys.p],
+      [
+        JSON.stringify({
+          stepAttemptId: run.parentStepAttemptId,
+          childNamespaceId: run.namespaceId,
+          childId: run.id,
+        }),
+      ],
+    );
   }
 
-  failWorkflowRun(
-    _params: Readonly<FailWorkflowRunParams>,
+  async extendWorkflowRunLease(
+    params: Readonly<ExtendWorkflowRunLeaseParams>,
   ): Promise<WorkflowRun> {
-    return notImplemented();
+    return await this.ownedRun(
+      await this.call("owExtendLease", {
+        id: params.workflowRunId,
+        workerId: params.workerId,
+        leaseMs: params.leaseDurationMs,
+      }),
+      "extend lease for workflow run",
+    );
   }
 
-  rescheduleWorkflowRunAfterFailedStepAttempt(
-    _params: Readonly<RescheduleWorkflowRunAfterFailedStepAttemptParams>,
+  async sleepWorkflowRun(
+    params: Readonly<SleepWorkflowRunParams>,
   ): Promise<WorkflowRun> {
-    return notImplemented();
+    return await this.ownedRun(
+      await this.call("owSleepRun", {
+        id: params.workflowRunId,
+        workerId: params.workerId,
+        availableAt: toMs(params.availableAt),
+      }),
+      "sleep workflow run",
+    );
   }
 
-  cancelWorkflowRun(
-    _params: Readonly<CancelWorkflowRunParams>,
+  async completeWorkflowRun(
+    params: Readonly<CompleteWorkflowRunParams>,
   ): Promise<WorkflowRun> {
-    return notImplemented();
+    return await this.ownedRun(
+      await this.call("owCompleteRun", {
+        id: params.workflowRunId,
+        workerId: params.workerId,
+        output: await this.encode("output", params.output),
+      }),
+      "mark workflow run completed",
+    );
+  }
+
+  async failWorkflowRun(
+    params: Readonly<FailWorkflowRunParams>,
+  ): Promise<WorkflowRun> {
+    let { attempts, deadlineAt } = params;
+    // callers that predate these fields don't pass the run's state
+    if (attempts === undefined || deadlineAt === undefined) {
+      const run = await this.getWorkflowRun({
+        workflowRunId: params.workflowRunId,
+      });
+      if (!run) throw new Error("Workflow run not found");
+      attempts = run.attempts;
+      deadlineAt = run.deadlineAt;
+    }
+    const update = computeFailedWorkflowRunUpdate(
+      params.retryPolicy,
+      attempts,
+      deadlineAt,
+      params.error,
+      new Date(),
+    );
+    return await this.ownedRun(
+      await this.call("owFailRun", {
+        id: params.workflowRunId,
+        workerId: params.workerId,
+        status: update.status,
+        availableAt: toMs(update.availableAt),
+        finishedAt: toMs(update.finishedAt),
+        error: this.encodeError(update.error),
+      }),
+      "mark workflow run failed",
+    );
+  }
+
+  async rescheduleWorkflowRunAfterFailedStepAttempt(
+    params: Readonly<RescheduleWorkflowRunAfterFailedStepAttemptParams>,
+  ): Promise<WorkflowRun> {
+    return await this.ownedRun(
+      await this.call("owRescheduleRun", {
+        id: params.workflowRunId,
+        workerId: params.workerId,
+        availableAt: toMs(params.availableAt),
+        error: this.encodeError(params.error),
+      }),
+      "reschedule workflow run after failed step attempt",
+    );
+  }
+
+  async cancelWorkflowRun(
+    params: Readonly<CancelWorkflowRunParams>,
+  ): Promise<WorkflowRun> {
+    // safety: owCancelRun replies with this shape.
+    const reply = (await this.call("owCancelRun", {
+      id: params.workflowRunId,
+    })) as { changed: boolean; run?: Row };
+    const run = reply.run ? await this.toRun(reply.run) : null;
+    if (!reply.changed) {
+      return resolveCancelWorkflowRunConflict(params.workflowRunId, run);
+    }
+    requireRow(run, "cancel workflow run");
+    await this.wakeParentElsewhere(run);
+    return run;
   }
 
   // ---- step attempts ------------------------------------------------------

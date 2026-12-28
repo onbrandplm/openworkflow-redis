@@ -164,6 +164,10 @@ end
 local function after_finish(id, run, now)
 end
 
+-- Retention hook, run on every claim so age limits hold on idle queues.
+local function after_claim(now)
+end
+
 on_finish = function(id, run, now)
   if run.parentStepAttemptId and run.parentStepAttemptNamespaceId == run.namespaceId then
     wake_parent_step(run.parentStepAttemptId, run.namespaceId, id, now)
