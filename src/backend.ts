@@ -54,7 +54,15 @@ import type { ClaimManyResult, ClaimRequest } from "./claim.js";
 import type { RedisExecutor } from "./executor.js";
 import { keys } from "./keys.js";
 import type { Keys } from "./keys.js";
-import { encodeError, encodePayload } from "./payload.js";
+import {
+  byteLength,
+  CHUNK_MARKER_PREFIX,
+  encodeError,
+  encodePayload,
+  joinParts,
+  REPLAY_MARKER,
+  splitIntoParts,
+} from "./payload.js";
 import type { OversizedPolicy } from "./payload.js";
 import {
   asRow,
@@ -84,8 +92,14 @@ export interface BackendOptions {
   removeOnFail?: KeepRuns;
 }
 
-/** A payload field as scripts take it: JSON text, or absent for null. */
-type FieldValue = string | undefined;
+/**
+ * A payload field as scripts take it: JSON text, chunk parts staged under an
+ * upload id, or absent for null.
+ */
+type FieldValue = string | { upload: string; count: number } | undefined;
+
+/** Staged chunk parts that no record claimed expire after this long. */
+const STAGE_TTL_SECONDS = 3600;
 
 const DEFAULT_MAX_PAYLOAD_BYTES = 1_048_576;
 
@@ -122,23 +136,123 @@ export class BackendCore implements Backend {
   }
 
   /**
-   * Encode a payload field, applying the size policy.
+   * Encode payload fields for one request, applying the size policy.
+   *
+   * With the chunk policy no request carries more than `maxPayloadBytes` of
+   * payload: oversized fields are split, and when several smaller fields
+   * together exceed the limit the largest are staged too. Parts are uploaded
+   * one request each under a staging key; the script that writes the record
+   * moves them into place and fails if any is missing.
+   * @param values - Payloads by field name; null and undefined are omitted
+   * @param replayField - Field the replay policy applies to, if any
+   * @returns Field values for the script, and whether `replayField` is replayed
+   */
+  protected async encodeFields<Field extends string>(
+    values: Readonly<Record<Field, JsonValue | null | undefined>>,
+    replayField?: Field,
+  ): Promise<{ fields: Record<Field, FieldValue>; replay: boolean }> {
+    // safety: every field is assigned below or stays undefined.
+    const fields = {} as Record<Field, FieldValue>;
+    const inline: Array<{ field: Field; json: string; size: number }> = [];
+    const chunked: Array<{ field: Field; parts: Array<string> }> = [];
+    let replay = false;
+
+    // safety: Object.entries returns the record's own field names.
+    const entries = Object.entries(values) as Array<
+      [Field, JsonValue | null | undefined]
+    >;
+    for (const [field, value] of entries) {
+      if (value === null || value === undefined) continue;
+      const encoded = encodePayload(field, value, {
+        maxPayloadBytes: this.maxPayloadBytes,
+        policy: this.oversizedPayload,
+        replayAllowed: field === replayField,
+      });
+      if (encoded.kind === "inline") {
+        // inline values travel JSON-escaped inside the script argument
+        const size = byteLength(JSON.stringify(encoded.value));
+        inline.push({ field, json: encoded.value, size });
+      } else if (encoded.kind === "chunks") {
+        chunked.push({ field, parts: encoded.parts });
+      } else {
+        replay = true;
+      }
+    }
+
+    if (this.oversizedPayload === "chunk") {
+      inline.sort((a, b) => a.size - b.size);
+      let total = inline.reduce((sum, entry) => sum + entry.size, 0);
+      while (total > this.maxPayloadBytes) {
+        const largest = inline.pop();
+        if (!largest) break;
+        total -= largest.size;
+        chunked.push({
+          field: largest.field,
+          parts: splitIntoParts(largest.json, this.maxPayloadBytes),
+        });
+      }
+    }
+
+    for (const entry of inline) fields[entry.field] = entry.json;
+    for (const entry of chunked) {
+      const upload = randomUUID();
+      const stage = this.keys.stage(upload);
+      for (const part of entry.parts) {
+        await this.executor.batch([
+          ["RPUSH", stage, part],
+          ["EXPIRE", stage, STAGE_TTL_SECONDS],
+        ]);
+      }
+      fields[entry.field] = { upload, count: entry.parts.length };
+    }
+    return { fields, replay };
+  }
+
+  /**
+   * Encode one payload field.
    * @param field - Field name
    * @param value - Payload
-   * @returns JSON text, or undefined for null
+   * @returns Field value for the script; undefined for null
    */
   protected async encode(
     field: string,
     value: JsonValue | null | undefined,
   ): Promise<FieldValue> {
-    if (value === null || value === undefined) return undefined;
-    const encoded = encodePayload(field, value, {
-      maxPayloadBytes: this.maxPayloadBytes,
-      policy: "error",
-      replayAllowed: false,
-    });
-    if (encoded.kind !== "inline") throw new Error("unreachable");
-    return encoded.value;
+    const { fields } = await this.encodeFields({ [field]: value });
+    return fields[field];
+  }
+
+  /**
+   * Resolve the stored form of a record's payload fields: fetch chunked
+   * fields one part per request, and drop outputs that were not stored.
+   * @param recordKey - Key of the record hash
+   * @param row - Record hash as a script returned it
+   * @returns The row with JSON text in every payload field
+   */
+  protected async hydrate(recordKey: string, row: Row): Promise<Row> {
+    let resolved = row;
+    for (const [field, value] of Object.entries(row)) {
+      if (value === REPLAY_MARKER) {
+        const { [field]: _dropped, ...rest } = resolved;
+        resolved = rest;
+      } else if (value.startsWith(CHUNK_MARKER_PREFIX)) {
+        const count = Number(value.slice(CHUNK_MARKER_PREFIX.length));
+        const parts: Array<string> = [];
+        for (let index = 0; index < count; index++) {
+          const [part] = await this.executor.batch([
+            ["LINDEX", `${recordKey}:chunk:${field}`, index],
+          ]);
+          if (typeof part !== "string") {
+            throw new TypeError(
+              `Chunk ${String(index)} of "${field}" is missing; the record was removed while it was being read`,
+            );
+          }
+          parts.push(part);
+        }
+        resolved = { ...resolved, [field]: joinParts(parts) };
+      }
+    }
+    return resolved;
   }
 
   /**
@@ -151,15 +265,21 @@ export class BackendCore implements Backend {
   }
 
   protected async toRun(row: Row): Promise<WorkflowRun> {
-    return rowToWorkflowRun(row);
+    return rowToWorkflowRun(
+      await this.hydrate(this.keys.run(row["id"] ?? ""), row),
+    );
   }
 
   protected async toStep(row: Row): Promise<StepAttempt> {
-    return rowToStepAttempt(row);
+    return rowToStepAttempt(
+      await this.hydrate(this.keys.step(row["id"] ?? ""), row),
+    );
   }
 
   protected async toSchedule(row: Row): Promise<WorkflowSchedule> {
-    return rowToWorkflowSchedule(row);
+    return rowToWorkflowSchedule(
+      await this.hydrate(this.keys.sched(row["id"] ?? ""), row),
+    );
   }
 
   // ---- workflow runs ------------------------------------------------------
@@ -174,15 +294,18 @@ export class BackendCore implements Backend {
     id: string,
     params: Readonly<CreateWorkflowRunParams>,
   ): Promise<Record<string, FieldValue>> {
+    const { fields } = await this.encodeFields({
+      config: params.config,
+      context: params.context,
+      input: params.input,
+    });
     return {
       id,
       namespaceId: this.namespaceId,
       workflowName: params.workflowName,
       version: params.version ?? undefined,
       idempotencyKey: params.idempotencyKey ?? undefined,
-      config: await this.encode("config", params.config),
-      context: await this.encode("context", params.context),
-      input: await this.encode("input", params.input),
+      ...fields,
       parentStepAttemptNamespaceId:
         params.parentStepAttemptNamespaceId ?? undefined,
       parentStepAttemptId: params.parentStepAttemptId ?? undefined,
@@ -468,6 +591,11 @@ export class BackendCore implements Backend {
     params: Readonly<CreateStepAttemptParams>,
   ): Promise<StepAttempt> {
     const { context } = params;
+    const payloads = await this.encodeFields({
+      config: params.config,
+      // safety: step attempt contexts are plain JSON objects.
+      context: context as JsonValue | null,
+    });
     const row = asRow(
       await this.call("owCreateStep", {
         runId: params.workflowRunId,
@@ -481,9 +609,7 @@ export class BackendCore implements Backend {
               ? undefined
               : String(params.stepIndex),
           kind: params.kind,
-          config: await this.encode("config", params.config),
-          // safety: step attempt contexts are plain JSON objects.
-          context: await this.encode("context", context as JsonValue | null),
+          ...payloads.fields,
         },
         // indexes the attempt so sendSignal can find it
         signal: context?.kind === "signal-wait" ? context.signal : undefined,
@@ -531,16 +657,24 @@ export class BackendCore implements Backend {
   async completeStepAttempt(
     params: Readonly<CompleteStepAttemptParams>,
   ): Promise<StepAttempt> {
+    const { fields, replay } = await this.encodeFields(
+      { output: params.output },
+      "output",
+    );
     const row = asRow(
       await this.call("owCompleteStep", {
         runId: params.workflowRunId,
         stepId: params.stepAttemptId,
         workerId: params.workerId,
-        output: await this.encode("output", params.output),
+        output: fields.output,
+        replay: replay || undefined,
       }),
     );
     requireRow(row, "mark step attempt completed");
-    return await this.toStep(row);
+    const step = await this.toStep(row);
+    // the output was not stored, but this execution still gets it; the step
+    // runs again when the workflow is next resumed
+    return replay ? { ...step, output: params.output } : step;
   }
 
   async failStepAttempt(
@@ -580,9 +714,12 @@ export class BackendCore implements Backend {
     params: Readonly<SendSignalParams>,
   ): Promise<SendSignalResult> {
     // safety: owSendSignal replies with this shape.
+    const data = await this.encode("data", params.data);
     const reply = (await this.call("owSendSignal", {
       signal: params.signal,
-      data: await this.encode("data", params.data),
+      // chunked data is staged once and copied to each delivery
+      data: typeof data === "string" ? data : undefined,
+      dataUpload: typeof data === "object" ? data : undefined,
       idempotencyKey: params.idempotencyKey ?? undefined,
     })) as { workflowRunIds?: unknown };
     // cjson encodes an empty table as an object
@@ -600,10 +737,12 @@ export class BackendCore implements Backend {
       await this.call("owGetSignalDelivery", { stepId: params.stepAttemptId }),
     );
     if (!row) return undefined;
-    return row["data"] === undefined
-      ? null
-      : // safety: the data field holds JSON text written by sendSignal.
-        (JSON.parse(row["data"]) as JsonValue);
+    const { data } = await this.hydrate(
+      this.keys.signalDelivery(params.stepAttemptId),
+      row,
+    );
+    // safety: the data field holds JSON text written by sendSignal.
+    return data === undefined ? null : (JSON.parse(data) as JsonValue);
   }
 
   // ---- schedules ----------------------------------------------------------

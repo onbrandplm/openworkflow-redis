@@ -6,6 +6,7 @@ import { IoredisExecutor } from "./executor.js";
 
 export type { BackendOptions, KeepRuns } from "../backend.js";
 export { IoredisExecutor } from "./executor.js";
+export { PayloadTooLargeError } from "../payload.js";
 
 /** Options of the ioredis transport. */
 export type BackendRedisOptions = BackendOptions & {
