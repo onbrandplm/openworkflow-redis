@@ -304,6 +304,20 @@ plus tests for payload limits, retention, claim batching and waiting, and
 cross-transport use. `REDIS_URL`, `UPSTASH_URL` and `UPSTASH_TOKEN` override
 the defaults.
 
+### Releasing
+
+CI runs on every pull request and push to `main`. To release, set the version
+in `package.json`, merge, then push a matching tag:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The release workflow reruns CI, publishes to npm with provenance, and creates
+a GitHub release with generated notes. It needs an `NPM_TOKEN` repository
+secret. A version with a hyphen (`0.2.0-beta.1`) is published under the `next`
+tag.
+
 ## License
 
 MIT

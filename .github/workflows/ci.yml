@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - run: npm ci
+
+      # Redis on 6399 and the REST proxy on 8079, as the tests expect
+      - name: Start Redis and the REST proxy
+        run: docker compose up -d --wait redis redis-http
+
+      - run: npm run format
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+
+      - name: Check the package contents
+        run: npm pack --dry-run
+
+      - name: Typecheck the examples
+        working-directory: examples
+        run: |
+          npm ci
+          npm run typecheck
+
+      - name: Service logs
+        if: failure()
+        run: docker compose logs

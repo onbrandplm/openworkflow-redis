@@ -12,6 +12,10 @@
     "workflow"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/onbrandplm/openworkflow-redis.git"
+  },
   "files": [
     "dist",
     "!*.tsbuildinfo",
