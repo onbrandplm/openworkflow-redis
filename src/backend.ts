@@ -948,7 +948,7 @@ export class BackendCore implements Backend {
   async enqueueScheduledRuns(
     params: Readonly<EnqueueScheduledRunsParams>,
   ): Promise<number> {
-    const before = String(params.before.getTime());
+    const before = toMs(params.before) ?? "";
     const due = asRows(
       await this.call("owDueSchedules", { before, limit: params.limit }),
     );
@@ -1016,9 +1016,14 @@ function stripPayloads(row: Row): Row {
  * Epoch milliseconds of a date, as scripts take them.
  * @param value - Date, or null
  * @returns Milliseconds as a string, or undefined for null
+ * @throws {RangeError} When the date is invalid
  */
 export function toMs(
   value: Readonly<Date> | null | undefined,
 ): string | undefined {
-  return value ? String(value.getTime()) : undefined;
+  if (!value) return undefined;
+  const time = value.getTime();
+  // scripts are not rolled back: a bad timestamp must never reach one
+  if (!Number.isFinite(time)) throw new RangeError("Invalid date");
+  return String(time);
 }

@@ -299,6 +299,21 @@ describe("pull request review", () => {
     await other.stop();
   });
 
+  test("an invalid date is rejected before anything is written", async () => {
+    const backend = createBackend({ redis });
+    await expect(
+      backend.createWorkflowRun({
+        ...newRun,
+        availableAt: new Date(Number.NaN),
+      }),
+    ).rejects.toBeInstanceOf(RangeError);
+    await expect(
+      backend.createWorkflowRun({ ...newRun, deadlineAt: new Date("nope") }),
+    ).rejects.toBeInstanceOf(RangeError);
+    expect((await backend.listWorkflowRuns({})).data).toEqual([]);
+    await backend.stop();
+  });
+
   test("the rerun step listing can leave payloads out", async () => {
     const namespaceId = randomUUID();
     const backend = createBackend({ redis, namespaceId });
