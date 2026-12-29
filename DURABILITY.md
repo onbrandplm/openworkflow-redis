@@ -67,7 +67,8 @@ either setting off:
 - **Creating a run or a step attempt** with an id that already exists returns
   the existing record and changes nothing. A run that finished and was removed
   by retention in the meantime is remembered for 60 seconds, without its
-  payloads, and is not created again.
+  payloads, and is not created again. The same holds for a create that an
+  idempotency key answered with an earlier run.
 - **Chunk parts** are stored by index, so a repeated part is stored once.
 - **Everything else** checks the state it expects before writing, so the
   repeat does nothing. One visible effect remains: a repeated call that

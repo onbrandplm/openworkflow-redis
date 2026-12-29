@@ -176,6 +176,16 @@ local function idem_key(workflow_name, key)
   return P .. ':idem:' .. string.len(workflow_name) .. ':' .. workflow_name .. ':' .. key
 end
 
+-- Record, for a short while and without payloads, the run a create with this
+-- request id resulted in.
+local function remember_made(request_id, run)
+  local kept = {}
+  for field, v in pairs(run) do
+    if not PAYLOAD[field] then kept[field] = v end
+  end
+  redis.call('SET', P .. ':gone:' .. request_id, cjson.encode(kept), 'PX', RESEND_WINDOW_MS)
+end
+
 --RETENTION--
 
 on_finish = function(id, run, now)
@@ -195,8 +205,12 @@ local function made_run(id)
   local run = get_run(id)
   if run then return run end
   local gone = redis.call('GET', P .. ':gone:' .. id)
-  if gone then return cjson.decode(gone) end
-  return nil
+  if not gone then return nil end
+  local kept = cjson.decode(gone)
+  -- a create answered with an earlier run (same idempotency key) is recorded
+  -- under its own id: prefer that run as it is now, if it is still there
+  if kept.id ~= id then return get_run(kept.id) or kept end
+  return kept
 end
 
 local function insert_run(r, now, dedupe, idem_period_ms, idem_cutoff)
@@ -208,6 +222,9 @@ local function insert_run(r, now, dedupe, idem_period_ms, idem_cutoff)
         local existing = get_run(existing_id)
         -- the window is measured on the caller's clock, as the SQL backends do
         if existing and tonumber(existing.createdAt) >= tonumber(idem_cutoff) then
+          -- this request made no run of its own; if it is sent again after
+          -- retention removed the existing one, it must still not make one
+          if existing_id ~= r.id then remember_made(r.id, existing) end
           return existing
         end
       end

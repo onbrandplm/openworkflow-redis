@@ -130,6 +130,32 @@ describe("a command the client sends twice", () => {
     await plain.stop();
   });
 
+  test("a create answered with an earlier run still names it once retention removed that run", async () => {
+    const namespaceId = randomUUID();
+    const options = { namespaceId, removeOnComplete: true };
+    const plain = createBackend({ redis, ...options });
+    const workerId = randomUUID();
+    const keyed = { ...newRun, idempotencyKey: "once" };
+    const earlier = await plain.createWorkflowRun(keyed);
+    const backend = resending("owCreateRun", options, async () => {
+      await plain.claimWorkflowRun({ workerId, leaseDurationMs: 30_000 });
+      await plain.completeWorkflowRun({
+        workflowRunId: earlier.id,
+        workerId,
+        output: null,
+      });
+    });
+
+    const run = await backend.createWorkflowRun(keyed);
+
+    expect(run.id).toBe(earlier.id);
+    expect(
+      await plain.claimWorkflowRun({ workerId, leaseDurationMs: 30_000 }),
+    ).toBeNull();
+    await backend.stop();
+    await plain.stop();
+  });
+
   test("a step create does not reset a step completed in between", async () => {
     const namespaceId = randomUUID();
     const plain = createBackend({ redis, namespaceId });
