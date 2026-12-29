@@ -1,0 +1,83 @@
+{
+  "name": "openworkflow-redis",
+  "version": "0.1.0",
+  "description": "Redis backend for OpenWorkflow: durable workflows on ioredis or Upstash REST, with payload size limits and BullMQ-style retention",
+  "keywords": [
+    "durable execution",
+    "durable workflow",
+    "ioredis",
+    "openworkflow",
+    "redis",
+    "upstash",
+    "workflow"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/onbrandplm/openworkflow-redis.git"
+  },
+  "files": [
+    "dist",
+    "!*.tsbuildinfo",
+    "DURABILITY.md"
+  ],
+  "type": "module",
+  "exports": {
+    "./ioredis": {
+      "types": "./dist/ioredis/index.d.ts",
+      "default": "./dist/ioredis/index.js"
+    },
+    "./upstash": {
+      "types": "./dist/upstash/index.d.ts",
+      "default": "./dist/upstash/index.js"
+    }
+  },
+  "scripts": {
+    "bench": "npm run build && node bench/bench.ts",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "ci": "npm run format && npm run lint && npm run typecheck && npm run build && npm test",
+    "clean": "rm -rf dist",
+    "format": "oxfmt --check",
+    "format:fix": "oxfmt",
+    "lint": "oxlint .",
+    "prepublishOnly": "npm run build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "prepare": "husky"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "^21.3.0",
+    "@commitlint/config-conventional": "^21.3.0",
+    "@commitlint/types": "^21.3.0",
+    "@tsconfig/node22": "^22.0.8",
+    "@tsconfig/strictest": "^2.0.9",
+    "@types/node": "^24.19.5",
+    "@upstash/redis": "^1.41.1",
+    "husky": "^9.1.7",
+    "ioredis": "^5.11.1",
+    "openworkflow": "^0.12.0",
+    "oxfmt": "^0.85.0",
+    "oxlint": "^1.100.0",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
+  },
+  "peerDependencies": {
+    "@upstash/redis": ">=1 <2",
+    "ioredis": ">=5 <6",
+    "openworkflow": ">=0.12.0 <0.13.0"
+  },
+  "peerDependenciesMeta": {
+    "@upstash/redis": {
+      "optional": true
+    },
+    "ioredis": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22.22.0"
+  },
+  "allowScripts": {
+    "fsevents": false
+  }
+}
