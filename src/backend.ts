@@ -911,22 +911,32 @@ export class BackendCore implements Backend {
   async pauseWorkflowSchedule(
     params: Readonly<WorkflowScheduleIdParams & { paused: boolean }>,
   ): Promise<WorkflowSchedule> {
-    const schedule = await this.getWorkflowSchedule(params);
-    requireRow(schedule, "change schedule pause state");
-    const wasPaused = schedule.nextRunAt === null;
-    if (wasPaused === params.paused) return schedule;
-    const next = params.paused
-      ? null
-      : nextScheduleOccurrence(schedule, new Date());
-    const row = asRow(
-      await this.call("owSetScheduleNext", {
+    // The next run time is computed here, from the definition as read. The
+    // script refuses it if the definition changed in between; read again.
+    for (let attempt = 0; attempt < SCHEDULE_RETRIES; attempt++) {
+      const schedule = await this.getWorkflowSchedule(params);
+      requireRow(schedule, "change schedule pause state");
+      const wasPaused = schedule.nextRunAt === null;
+      if (wasPaused === params.paused) return schedule;
+      const next = params.paused
+        ? null
+        : nextScheduleOccurrence(schedule, new Date());
+      const reply = await this.call("owSetScheduleNext", {
         id: params.workflowScheduleId,
         wasPaused,
+        cron: schedule.cron,
+        timezone: schedule.timezone,
         nextRunAt: toMs(next),
-      }),
+      });
+      // safety: the script replies with a schedule hash or { conflict }.
+      if ((reply as { conflict?: unknown } | null)?.conflict === true) continue;
+      const row = asRow(reply);
+      requireRow(row, "change schedule pause state");
+      return await this.toSchedule(row);
+    }
+    throw new Error(
+      `Workflow schedule ${params.workflowScheduleId} kept changing while its pause state was being changed`,
     );
-    requireRow(row, "change schedule pause state");
-    return await this.toSchedule(row);
   }
 
   async deleteWorkflowSchedule(
@@ -948,6 +958,8 @@ export class BackendCore implements Backend {
     const items = due.map((row) => ({
       id: row["id"],
       expectNext: row["nextRunAt"],
+      cron: row["cron"],
+      timezone: row["timezone"],
       next: toMs(
         nextScheduleOccurrence(
           { cron: row["cron"] ?? "", timezone: row["timezone"] ?? "" },
@@ -971,6 +983,9 @@ export class BackendCore implements Backend {
     await this.executor.close();
   }
 }
+
+/** How often a schedule change is retried when it is modified concurrently. */
+const SCHEDULE_RETRIES = 5;
 
 /** Upper bound on the steps of a run read for a rerun. */
 const MAX_RERUN_STEPS = 100_000;

@@ -225,6 +225,80 @@ describe("pull request review", () => {
     await backend.stop();
   });
 
+  test("a null config is stored and read back as null", async () => {
+    const backend = createBackend({ redis });
+    const created = await backend.createWorkflowRun({
+      ...newRun,
+      config: null,
+    });
+    expect(created.config).toBeNull();
+    const workerId = randomUUID();
+    const run = await backend.claimWorkflowRun({
+      workerId,
+      leaseDurationMs: 30_000,
+    });
+    expect(run?.config).toBeNull();
+    const attempt = await backend.createStepAttempt({
+      workflowRunId: created.id,
+      workerId,
+      stepName: "s",
+      kind: "function",
+      config: null,
+      context: null,
+    });
+    expect(attempt.config).toBeNull();
+    expect((await history(backend, created.id))[0]?.config).toBeNull();
+    await backend.stop();
+  });
+
+  test("resuming a schedule uses the definition as it is when the resume lands", async () => {
+    const namespaceId = randomUUID();
+    const other = createBackend({ redis, namespaceId });
+    const schedule = {
+      id: "s",
+      workflowName: "wf",
+      input: null,
+      timezone: "UTC",
+    };
+    await other.upsertWorkflowSchedule({ ...schedule, cron: "* * * * *" });
+    await other.pauseWorkflowSchedule({
+      workflowScheduleId: "s",
+      paused: true,
+    });
+
+    // between this backend reading the schedule and resuming it, someone
+    // changes it from every minute to once a year
+    const inner = new IoredisExecutor(redis);
+    let interfered = false;
+    const racing: RedisExecutor = {
+      run: async (name, keyNames, args) => {
+        if (name === "owSetScheduleNext" && !interfered) {
+          interfered = true;
+          await other.upsertWorkflowSchedule({
+            ...schedule,
+            cron: "0 0 1 1 *",
+          });
+        }
+        return await inner.run(name, keyNames, args);
+      },
+      batch: (commands) => inner.batch(commands),
+      close: () => inner.close(),
+    };
+    const backend = new BackendCore(racing, { namespaceId });
+    const resumed = await backend.pauseWorkflowSchedule({
+      workflowScheduleId: "s",
+      paused: false,
+    });
+    expect(interfered).toBe(true);
+    expect(resumed.cron).toBe("0 0 1 1 *");
+    // not "next minute", which the old definition would give
+    expect(resumed.nextRunAt?.getTime()).toBeGreaterThan(
+      Date.now() + 60 * 60 * 1000,
+    );
+    await backend.stop();
+    await other.stop();
+  });
+
   test("the rerun step listing can leave payloads out", async () => {
     const namespaceId = randomUUID();
     const backend = createBackend({ redis, namespaceId });

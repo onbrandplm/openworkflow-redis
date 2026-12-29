@@ -54,14 +54,18 @@ end
 return rows_reply(rows)
 `,
 
-  // Set or clear the next run time, only if the schedule's paused state is
-  // still what the caller saw. { id, wasPaused, nextRunAt? }
+  // Set or clear the next run time, only if the schedule is still what the
+  // caller saw: nextRunAt was computed from that cron and timezone.
+  // { id, wasPaused, cron, timezone, nextRunAt? } -> schedule, or { conflict }
   owSetScheduleNext: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
 local key = P .. ':sched:' .. a.id
 local schedule = hgetall(key)
 if not schedule then return false end
+if schedule.cron ~= a.cron or schedule.timezone ~= a.timezone then
+  return cjson.encode({ conflict = true })
+end
 if (schedule.nextRunAt == nil) == a.wasPaused then
   apply(key, schedule, { nextRunAt = a.nextRunAt or false, updatedAt = ms(now) })
   if schedule.nextRunAt then
@@ -100,8 +104,9 @@ return rows_reply(rows)
 `,
 
   // Enqueue one run per due schedule and advance it, skipping schedules
-  // another dispatcher already advanced.
-  // { before, namespaceId, items: [{ id, expectNext, next, runId }] } -> count
+  // another dispatcher already advanced or whose definition changed since
+  // "next" was computed from it.
+  // { before, namespaceId, items: [{ id, expectNext, cron, timezone, next, runId }] } -> count
   owEnqueueScheduled: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
@@ -109,7 +114,8 @@ local count = 0
 for _, item in ipairs(a.items) do
   local key = P .. ':sched:' .. item.id
   local schedule = hgetall(key)
-  if schedule and schedule.nextRunAt == item.expectNext then
+  if schedule and schedule.nextRunAt == item.expectNext
+    and schedule.cron == item.cron and schedule.timezone == item.timezone then
     redis.call('HSET', key, 'nextRunAt', item.next, 'updatedAt', a.before)
     redis.call('ZADD', P .. ':scheds:due', item.next, item.id)
     local run = {

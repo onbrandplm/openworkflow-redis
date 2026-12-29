@@ -49,12 +49,6 @@ function json(value: string | undefined): JsonValue | null {
   return JSON.parse(value) as JsonValue | null;
 }
 
-function requiredJson(value: string | undefined, field: string): JsonValue {
-  const parsed = json(value);
-  if (parsed === null) throw new Error(`${field} is required`);
-  return parsed;
-}
-
 /**
  * Convert a run hash to a WorkflowRun.
  * @param row - Run hash with chunked fields already resolved
@@ -70,7 +64,8 @@ export function rowToWorkflowRun(row: Row): WorkflowRun {
     // safety: scripts only write domain status values.
     status: row["status"] as WorkflowRun["status"],
     idempotencyKey: row["idempotencyKey"] ?? null,
-    config: requiredJson(row["config"], "config"),
+    // JSON null is a valid config, and is stored as an absent field
+    config: json(row["config"]),
     context: json(row["context"]),
     input: json(row["input"]),
     output: json(row["output"]),
@@ -105,7 +100,8 @@ export function rowToStepAttempt(row: Row): StepAttempt {
     // safety: scripts only write domain kind and status values.
     kind: row["kind"] as StepAttempt["kind"],
     status: row["status"] as StepAttempt["status"],
-    config: requiredJson(row["config"], "config"),
+    // JSON null is a valid config, and is stored as an absent field
+    config: json(row["config"]),
     // safety: the context field holds a step attempt context.
     context: json(row["context"]) as StepAttempt["context"],
     output: json(row["output"]),

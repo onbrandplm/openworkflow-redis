@@ -144,9 +144,7 @@ difference.
 - Oversized errors are truncated instead of rejected, so a failure can always
   be recorded. The stored error may lack its stack or extra fields.
 - In `"chunk"` mode, a run removed by retention in the same call that finished
-  it returns `null` for its chunked fields other than the output. If its
-  `config` was chunked, that call throws after the run was completed and
-  removed.
+  it returns `null` for its chunked fields other than the output.
 
 ## Upstash and other hosted Redis
 
