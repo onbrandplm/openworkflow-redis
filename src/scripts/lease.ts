@@ -128,6 +128,11 @@ return cjson.encode(run)
   owSleepRun: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
+-- sent again after it already took effect: the run as it is now
+if op_seen(a) then
+  local current = made_run(a.id)
+  return current and cjson.encode(current) or false
+end
 local run = get_run(a.id)
 if not run or TERMINAL[run.status] or run.workerId ~= a.workerId then return false end
 
@@ -148,6 +153,7 @@ end
 local available_at = a.availableAt
 if ready and tonumber(a.availableAt) > now then available_at = ms(now) end
 update_run(a.id, run, { status = 'running', availableAt = available_at, workerId = false }, now)
+op_done(a)
 return cjson.encode(run)
 `,
 
@@ -155,6 +161,11 @@ return cjson.encode(run)
   owCompleteRun: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
+-- sent again after it already took effect: the run as it is now
+if op_seen(a) then
+  local current = made_run(a.id)
+  return current and cjson.encode(current) or false
+end
 local run = get_run(a.id)
 if not run_owned(run, a.workerId) then return false end
 if not uploads_ready({ a.output }) then return redis.error_reply(UPLOAD_INCOMPLETE) end
@@ -165,6 +176,7 @@ update_run(a.id, run, {
   availableAt = false,
   finishedAt = ms(now),
 }, now)
+op_done(a)
 return cjson.encode(run)
 `,
 
@@ -172,6 +184,11 @@ return cjson.encode(run)
   owFailRun: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
+-- sent again after it already took effect: the run as it is now
+if op_seen(a) then
+  local current = made_run(a.id)
+  return current and cjson.encode(current) or false
+end
 local run = get_run(a.id)
 if not run_owned(run, a.workerId) then return false end
 update_run(a.id, run, {
@@ -182,6 +199,7 @@ update_run(a.id, run, {
   workerId = false,
   startedAt = false,
 }, now)
+op_done(a)
 return cjson.encode(run)
 `,
 
@@ -189,6 +207,11 @@ return cjson.encode(run)
   owRescheduleRun: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
+-- sent again after it already took effect: the run as it is now
+if op_seen(a) then
+  local current = made_run(a.id)
+  return current and cjson.encode(current) or false
+end
 local run = get_run(a.id)
 if not run_owned(run, a.workerId) then return false end
 update_run(a.id, run, {
@@ -199,6 +222,7 @@ update_run(a.id, run, {
   workerId = false,
   startedAt = false,
 }, now)
+op_done(a)
 return cjson.encode(run)
 `,
 

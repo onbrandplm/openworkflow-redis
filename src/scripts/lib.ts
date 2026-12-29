@@ -176,6 +176,17 @@ local function idem_key(workflow_name, key)
   return P .. ':idem:' .. string.len(workflow_name) .. ':' .. workflow_name .. ':' .. key
 end
 
+-- Every call carries an operation id. A script whose repeat could act on
+-- state that changed since (a run claimed again, a new signal waiter) records
+-- the id once it has written, and answers a repeat without writing.
+local function op_seen(a)
+  return a.opId and redis.call('GET', P .. ':op:' .. a.opId)
+end
+
+local function op_done(a, value)
+  if a.opId then redis.call('SET', P .. ':op:' .. a.opId, value or '1', 'PX', RESEND_WINDOW_MS) end
+end
+
 -- Record, for a short while and without payloads, the run a create with this
 -- request id resulted in.
 local function remember_made(request_id, run)

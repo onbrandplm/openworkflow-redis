@@ -190,6 +190,132 @@ describe("a command the client sends twice", () => {
     await plain.stop();
   });
 
+  test("a signal is not delivered to a waiter that registered in between", async () => {
+    const namespaceId = randomUUID();
+    const plain = createBackend({ redis, namespaceId });
+    const signal = `s-${randomUUID()}`;
+    const waitFor = async () => {
+      const workerId = randomUUID();
+      const run = await plain.createWorkflowRun(newRun);
+      await plain.claimWorkflowRun({ workerId, leaseDurationMs: 30_000 });
+      return await plain.createStepAttempt({
+        workflowRunId: run.id,
+        workerId,
+        stepName: "wait",
+        kind: "signal-wait",
+        config: {},
+        context: {
+          kind: "signal-wait",
+          signal,
+          timeoutAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+      });
+    };
+    const first = await waitFor();
+    let second: Awaited<ReturnType<typeof waitFor>> | undefined;
+    const backend = resending("owSendSignal", { namespaceId }, async () => {
+      second = await waitFor();
+    });
+
+    const sent = await backend.sendSignal({
+      signal,
+      data: "go",
+      idempotencyKey: null,
+    });
+
+    expect(sent.workflowRunIds).toEqual([first.workflowRunId]);
+    expect(
+      await plain.getSignalDelivery({ stepAttemptId: second?.id ?? "" }),
+    ).toBeUndefined();
+    await backend.stop();
+    await plain.stop();
+  });
+
+  test("a sleep does not take the run back from the slot that claimed it again", async () => {
+    const namespaceId = randomUUID();
+    const plain = createBackend({ redis, namespaceId });
+    const workerId = randomUUID();
+    const claim = () =>
+      plain.claimWorkflowRun({ workerId, leaseDurationMs: 30_000 });
+    const run = await plain.createWorkflowRun(newRun);
+    await claim();
+    const backend = resending("owSleepRun", { namespaceId }, async () => {
+      // a worker slot keeps its id, so the same id holds the run again
+      expect((await claim())?.id).toBe(run.id);
+    });
+
+    await backend.sleepWorkflowRun({
+      workflowRunId: run.id,
+      workerId,
+      availableAt: new Date(),
+    });
+
+    expect(await plain.getWorkflowRun({ workflowRunId: run.id })).toMatchObject(
+      { status: "running", workerId, attempts: 2 },
+    );
+    await backend.stop();
+    await plain.stop();
+  });
+
+  test("a reschedule does not take the run back from the slot that claimed it again", async () => {
+    const namespaceId = randomUUID();
+    const plain = createBackend({ redis, namespaceId });
+    const workerId = randomUUID();
+    const claim = () =>
+      plain.claimWorkflowRun({ workerId, leaseDurationMs: 30_000 });
+    const run = await plain.createWorkflowRun(newRun);
+    await claim();
+    const backend = resending("owRescheduleRun", { namespaceId }, async () => {
+      expect((await claim())?.id).toBe(run.id);
+    });
+
+    await backend.rescheduleWorkflowRunAfterFailedStepAttempt({
+      workflowRunId: run.id,
+      workerId,
+      availableAt: new Date(),
+      error: { message: "step failed" },
+    });
+
+    expect(await plain.getWorkflowRun({ workflowRunId: run.id })).toMatchObject(
+      { status: "running", workerId, attempts: 2 },
+    );
+    await backend.stop();
+    await plain.stop();
+  });
+
+  test("finishing a run twice reports the finished run both times", async () => {
+    const namespaceId = randomUUID();
+    const plain = createBackend({ redis, namespaceId });
+    const workerId = randomUUID();
+    const claim = () =>
+      plain.claimWorkflowRun({ workerId, leaseDurationMs: 30_000 });
+
+    const done = await plain.createWorkflowRun(newRun);
+    await claim();
+    const completed = await resending("owCompleteRun", {
+      namespaceId,
+    }).completeWorkflowRun({ workflowRunId: done.id, workerId, output: "out" });
+    expect(completed).toMatchObject({ status: "completed", output: "out" });
+
+    const broken = await plain.createWorkflowRun(newRun);
+    await claim();
+    const failed = await resending("owFailRun", {
+      namespaceId,
+    }).failWorkflowRun({
+      workflowRunId: broken.id,
+      workerId,
+      error: { message: "boom" },
+      retryPolicy: {
+        initialInterval: "1s",
+        backoffCoefficient: 1,
+        maximumInterval: "1s",
+        maximumAttempts: 1,
+      },
+    });
+    expect(failed.status).toBe("failed");
+    await plain.stop();
+  });
+
   test("chunked payloads survive every command being sent twice", async () => {
     const namespaceId = randomUUID();
     const options = {

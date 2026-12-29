@@ -61,24 +61,32 @@ after a reconnect (`autoResendUnfulfilledCommands`, on by default), and
 the first copy did run, Redis runs the script twice. You do not need to turn
 either setting off:
 
-- **Claims** carry an operation id. A repeat within 60 seconds returns the
-  runs the first execution leased, as long as each lease is still that one,
-  and leases nothing new.
+Every call carries an operation id, generated once, so each copy of a command
+has the same one.
+
+- **Claims.** A repeat within 60 seconds returns the runs the first execution
+  leased, as long as each lease is still that one, and leases nothing new.
 - **Creating a run or a step attempt** with an id that already exists returns
   the existing record and changes nothing. A run that finished and was removed
   by retention in the meantime is remembered for 60 seconds, without its
   payloads, and is not created again. The same holds for a create that an
   idempotency key answered with an earlier run.
+- **Sleeping, completing, failing or rescheduling a run.** A repeat returns the
+  run as it is now and writes nothing, even if the same worker slot has claimed
+  the run again since.
+- **Sending a signal.** A repeat returns the first answer and delivers to
+  nobody, including waiters that registered since, with or without an
+  idempotency key.
 - **Chunk parts** are stored by index, so a repeated part is stored once.
 - **Everything else** checks the state it expects before writing, so the
-  repeat does nothing. One visible effect remains: a repeated call that
-  finishes, fails, sleeps or reschedules a run finds the run no longer held
-  and reports that as an error, although the first copy succeeded. The stored
-  state is correct; the worker logs the error. A repeated `sendSignal` without
-  an idempotency key delivers once and reports no runs.
+  repeat does nothing.
 
-A repeat that arrives more than 60 seconds after the original is not
-recognised as one for claims and for runs removed by retention.
+Operation ids are kept for 60 seconds, one small key per claim that leased a
+run, per run transition and per signal. A repeat that arrives later than that
+is not recognised as one. One case still reports an error after succeeding: a
+repeated call that finished a run which retention removed in the same step,
+when that run was created more than 60 seconds earlier. The stored state is
+correct; the worker logs the error.
 
 ## The eviction policy must be `noeviction`
 

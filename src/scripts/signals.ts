@@ -7,6 +7,10 @@ export const SIGNAL_SCRIPTS: Record<string, string> = {
   owSendSignal: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
+-- sent again after it already delivered: the same answer, and no delivery
+-- to a waiter that registered since
+local seen = op_seen(a)
+if seen then return seen end
 local idem = a.idempotencyKey and (P .. ':sigidem:' .. string.len(a.signal) .. ':' .. a.signal .. ':' .. a.idempotencyKey)
 if idem then
   local earlier = redis.call('SMEMBERS', idem)
@@ -47,7 +51,9 @@ for _, run_id in ipairs(delivered) do
   end
   if idem then redis.call('SADD', idem, run_id) end
 end
-return cjson.encode({ workflowRunIds = delivered, n = #delivered })
+local reply = cjson.encode({ workflowRunIds = delivered, n = #delivered })
+op_done(a, reply)
+return reply
 `,
 
   // { stepId } -> { data? } or nil

@@ -191,7 +191,9 @@ export class BackendCore implements Backend {
     return await this.executor.run(
       name,
       [this.keys.p],
-      [JSON.stringify(args), this.retention],
+      // The id is part of the command, so a copy the client sends again
+      // after losing the reply carries the same one.
+      [JSON.stringify({ ...args, opId: randomUUID() }), this.retention],
     );
   }
 
@@ -509,8 +511,6 @@ export class BackendCore implements Backend {
     const reply = (await this.call("owClaimRuns", {
       workerIds: requests.map((request) => request.workerId),
       leaseMs: requests[0]?.leaseDurationMs ?? 0,
-      // the same id reaches Redis again if the client resends this command
-      opId: randomUUID(),
     })) as { runs?: unknown; nextAvailableAt?: number; now: number };
     // cjson encodes an empty table as an object
     const claimed = Array.isArray(reply.runs)
