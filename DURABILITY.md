@@ -53,6 +53,32 @@ above, and also:
 and this backend does not call `WAIT`. Redis Cluster and Sentinel have the same
 property.
 
+## Commands the client sends twice
+
+Both clients send a command again when they did not get its reply: ioredis
+after a reconnect (`autoResendUnfulfilledCommands`, on by default), and
+`@upstash/redis` when a request fails (`retry`, five attempts by default). If
+the first copy did run, Redis runs the script twice. You do not need to turn
+either setting off:
+
+- **Claims** carry an operation id. A repeat within 60 seconds returns the
+  runs the first execution leased, as long as each lease is still that one,
+  and leases nothing new.
+- **Creating a run or a step attempt** with an id that already exists returns
+  the existing record and changes nothing. A run that finished and was removed
+  by retention in the meantime is remembered for 60 seconds, without its
+  payloads, and is not created again.
+- **Chunk parts** are stored by index, so a repeated part is stored once.
+- **Everything else** checks the state it expects before writing, so the
+  repeat does nothing. One visible effect remains: a repeated call that
+  finishes, fails, sleeps or reschedules a run finds the run no longer held
+  and reports that as an error, although the first copy succeeded. The stored
+  state is correct; the worker logs the error. A repeated `sendSignal` without
+  an idempotency key delivers once and reports no runs.
+
+A repeat that arrives more than 60 seconds after the original is not
+recognised as one for claims and for runs removed by retention.
+
 ## The eviction policy must be `noeviction`
 
 With any other `maxmemory-policy`, Redis under memory pressure deletes keys it

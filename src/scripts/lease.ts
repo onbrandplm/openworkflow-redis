@@ -1,6 +1,6 @@
 /** Scripts that move a run through its lifecycle. ARGV[1] is a JSON object. */
 export const LEASE_SCRIPTS: Record<string, string> = {
-  // { workerIds: [...], leaseMs } -> { runs: [{ workerId, run }], nextAvailableAt? }
+  // { workerIds: [...], leaseMs, opId? } -> { runs: [{ workerId, run }], nextAvailableAt? }
   owClaimRuns: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
@@ -64,18 +64,38 @@ local function next_claimable()
   return nil, nil
 end
 
+-- A client that lost the reply to a claim sends the same claim again. Its
+-- operation id finds what the first execution leased, so the repeat hands
+-- those runs out again instead of leasing more that nobody would hold.
+local op_key = a.opId and (P .. ':op:' .. a.opId)
+local earlier = op_key and redis.call('GET', op_key)
 local claimed = {}
-for _, worker_id in ipairs(a.workerIds) do
-  local id, run = next_claimable()
-  if not id then break end
-  update_run(id, run, {
-    status = 'running',
-    attempts = ms(tonumber(run.attempts) + 1),
-    workerId = worker_id,
-    availableAt = ms(now + a.leaseMs),
-    startedAt = run.startedAt or ms(now),
-  }, now)
-  claimed[#claimed + 1] = { workerId = worker_id, run = run }
+if earlier then
+  for _, lease in ipairs(cjson.decode(earlier)) do
+    local run = get_run(lease[2])
+    -- only while the lease is still the one that execution took
+    if run and run.status == 'running' and run.workerId == lease[1] and run.attempts == lease[3] then
+      claimed[#claimed + 1] = { workerId = lease[1], run = run }
+    end
+  end
+else
+  local leases = {}
+  for _, worker_id in ipairs(a.workerIds) do
+    local id, run = next_claimable()
+    if not id then break end
+    update_run(id, run, {
+      status = 'running',
+      attempts = ms(tonumber(run.attempts) + 1),
+      workerId = worker_id,
+      availableAt = ms(now + a.leaseMs),
+      startedAt = run.startedAt or ms(now),
+    }, now)
+    claimed[#claimed + 1] = { workerId = worker_id, run = run }
+    leases[#leases + 1] = { worker_id, id, run.attempts }
+  end
+  if op_key and #leases > 0 then
+    redis.call('SET', op_key, cjson.encode(leases), 'PX', RESEND_WINDOW_MS)
+  end
 end
 
 after_claim(now)

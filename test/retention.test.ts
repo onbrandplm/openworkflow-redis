@@ -15,6 +15,7 @@ import {
   createBackend as createTcpBackend,
   createRedis,
   createUpstashBackend,
+  lastingKeys,
 } from "./support.js";
 
 const newRun: CreateWorkflowRunParams = {
@@ -180,7 +181,7 @@ describe.each<[string, (redis: Redis, options: BackendOptions) => BackendCore]>(
     ).toBeUndefined();
     expect((await backend.countWorkflowRuns()).completed).toBe(0);
     expect((await backend.listWorkflowRuns({})).data).toEqual([]);
-    const left = await redis.keys(`{ow:${namespaceId}}:*`);
+    const left = await lastingKeys(redis, namespaceId);
     expect(
       left.filter((key) => key.includes(run.id) || key.includes(step.id)),
     ).toEqual([]);
@@ -296,7 +297,7 @@ describe.each<[string, (redis: Redis, options: BackendOptions) => BackendCore]>(
       await backend.getWorkflowRun({ workflowRunId: handle.workflowRun.id }),
     ).toBeNull();
     expect((await backend.listWorkflowRuns({})).data).toEqual([]);
-    expect(await redis.keys(`{ow:${namespaceId}}:*`)).toEqual([]);
+    expect(await lastingKeys(redis, namespaceId)).toEqual([]);
   });
 
   test("returns the finished run even when its chunks were removed with it", async () => {

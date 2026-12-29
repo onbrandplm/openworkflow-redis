@@ -224,7 +224,7 @@ describe.each<[string, (redis: Redis) => RedisExecutor]>([
       const chunkKeys = await redis.keys(`{ow:${namespaceId}}:chunk:*`);
       expect(chunkKeys.length).toBe(4);
       for (const key of chunkKeys) {
-        for (const part of await redis.lrange(key, 0, -1)) {
+        for (const part of await redis.hvals(key)) {
           expect(Buffer.byteLength(part)).toBeLessThanOrEqual(MAX);
         }
       }

@@ -3,7 +3,7 @@ export interface Keys {
   /** The hash tag itself; scripts build their keys from it. */
   readonly p: string;
   run(id: string): string;
-  /** Key of the list holding a record field's chunk parts. */
+  /** Key of the hash holding a record field's chunk parts, by index. */
   chunk: (recordKey: string, field: string) => string;
   runChunk(id: string, field: string): string;
   readonly runsAll: string;

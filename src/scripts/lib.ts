@@ -15,6 +15,9 @@ const SHARED = String.raw`
 local P = KEYS[1]
 local TERMINAL = { completed = true, succeeded = true, failed = true, canceled = true }
 local ACTIVE = { pending = true, running = true, sleeping = true }
+local PAYLOAD = { config = true, context = true, input = true, output = true, error = true }
+-- How long a command sent again by the client is recognised as a repeat.
+local RESEND_WINDOW_MS = 60000
 
 local function now_ms()
   local t = redis.call('TIME')
@@ -38,7 +41,7 @@ local function skey(id) return P .. ':step:' .. id end
 local function get_run(id) return hgetall(rkey(id)) end
 local function get_step(id) return hgetall(skey(id)) end
 
--- Key of the list holding a record field's chunk parts. Chunks live in their
+-- Key of the hash holding a record field's chunk parts, by index. Chunks live in their
 -- own key space, so no record id can spell another record's chunk key.
 local function ckey(key, field)
   return P .. ':chunk:' .. string.sub(key, #P + 2) .. ':' .. field
@@ -54,7 +57,7 @@ end
 local function uploads_ready(fields)
   for _, v in pairs(fields) do
     if type(v) == 'table' then
-      if redis.call('LLEN', P .. ':stage:' .. v.upload) ~= tonumber(v.count) then
+      if redis.call('HLEN', P .. ':stage:' .. v.upload) ~= tonumber(v.count) then
         return false
       end
     end
@@ -185,6 +188,17 @@ end
 -- Insert a pending run from a table of fields. With dedupe, a run with the
 -- same workflow name and idempotency key created at or after idem_cutoff is
 -- returned instead.
+-- A run this id was already given to: the run itself, or what was kept of it
+-- if retention has removed it since. A client that lost the reply to a
+-- create sends the create again; it must get that run, not a second one.
+local function made_run(id)
+  local run = get_run(id)
+  if run then return run end
+  local gone = redis.call('GET', P .. ':gone:' .. id)
+  if gone then return cjson.decode(gone) end
+  return nil
+end
+
 local function insert_run(r, now, dedupe, idem_period_ms, idem_cutoff)
   if r.idempotencyKey then
     local ik = idem_key(r.workflowName, r.idempotencyKey)

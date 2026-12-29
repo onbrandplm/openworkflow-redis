@@ -145,6 +145,8 @@ return cjson.encode(count)
   owRerun: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
+local made = made_run(a.run.id)
+if made then return cjson.encode(made) end
 if not uploads_ready(a.run) then return redis.error_reply(UPLOAD_INCOMPLETE) end
 local run = insert_run(a.run, now, false, 0, 0)
 if a.stepIndex then

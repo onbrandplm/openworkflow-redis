@@ -258,9 +258,10 @@ export class BackendCore implements Backend {
     for (const entry of chunked) {
       const upload = randomUUID();
       const stage = this.keys.stage(upload);
-      for (const part of entry.parts) {
+      for (const [index, part] of entry.parts.entries()) {
+        // by index, so a part the client sends twice is stored once
         await this.executor.batch([
-          ["RPUSH", stage, part],
+          ["HSET", stage, index, part],
           ["EXPIRE", stage, STAGE_TTL_SECONDS],
         ]);
       }
@@ -307,7 +308,7 @@ export class BackendCore implements Backend {
         const parts: Array<string> = [];
         for (let index = 0; index < count; index++) {
           const [part] = await this.executor.batch([
-            ["LINDEX", this.keys.chunk(recordKey, field), index],
+            ["HGET", this.keys.chunk(recordKey, field), index],
           ]);
           if (typeof part !== "string") {
             if (missing === "throw") {
@@ -508,6 +509,8 @@ export class BackendCore implements Backend {
     const reply = (await this.call("owClaimRuns", {
       workerIds: requests.map((request) => request.workerId),
       leaseMs: requests[0]?.leaseDurationMs ?? 0,
+      // the same id reaches Redis again if the client resends this command
+      opId: randomUUID(),
     })) as { runs?: unknown; nextAvailableAt?: number; now: number };
     // cjson encodes an empty table as an object
     const claimed = Array.isArray(reply.runs)

@@ -77,6 +77,25 @@ export async function flushNamespace(
   if (found.length > 0) await redis.del(...found);
 }
 
+/**
+ * Keys of a namespace that stay until something deletes them. Records of
+ * commands the client might send again expire within a minute and are left out.
+ * @param redis - ioredis client
+ * @param namespaceId - Namespace to look in
+ * @returns Keys without an expiry
+ */
+export async function lastingKeys(
+  redis: Redis,
+  namespaceId: string,
+): Promise<Array<string>> {
+  const found = await redis.keys(`{ow:${namespaceId}}:*`);
+  const ttls = await Promise.all(found.map((key) => redis.pttl(key)));
+  return found.filter((_key, index) => {
+    const ttl = ttls[index] ?? -1;
+    return ttl < 0 || ttl > 60_000;
+  });
+}
+
 export type { BackendOptions };
 
 /**

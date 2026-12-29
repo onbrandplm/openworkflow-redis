@@ -51,6 +51,14 @@ local function remove_run(id)
       if redis.call('GET', ik) == id then redis.call('DEL', ik) end
     end
   end
+  if run and now_ms() - tonumber(run.createdAt) < RESEND_WINDOW_MS then
+    -- a create sent again must still find the run it made (see made_run)
+    local kept = {}
+    for field, v in pairs(run) do
+      if not PAYLOAD[field] then kept[field] = v end
+    end
+    redis.call('SET', P .. ':gone:' .. id, cjson.encode(kept), 'PX', RESEND_WINDOW_MS)
+  end
   delete_record(rkey(id), run)
 end
 

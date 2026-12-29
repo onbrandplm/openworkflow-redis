@@ -12,7 +12,7 @@ if idem then
   local earlier = redis.call('SMEMBERS', idem)
   if #earlier > 0 then return cjson.encode({ workflowRunIds = earlier, n = #earlier }) end
 end
-if a.dataUpload and redis.call('LLEN', P .. ':stage:' .. a.dataUpload.upload) ~= tonumber(a.dataUpload.count) then
+if a.dataUpload and redis.call('HLEN', P .. ':stage:' .. a.dataUpload.upload) ~= tonumber(a.dataUpload.count) then
   return redis.error_reply(UPLOAD_INCOMPLETE)
 end
 

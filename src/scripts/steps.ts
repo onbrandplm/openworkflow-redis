@@ -4,6 +4,9 @@ export const STEP_SCRIPTS: Record<string, string> = {
   owCreateStep: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
+-- sent again after its reply was lost: the step attempt as it is now
+local made = get_step(a.step.id)
+if made and made.workflowRunId == a.runId then return cjson.encode(made) end
 local run = get_run(a.runId)
 if not run_owned(run, a.workerId) then return false end
 if not uploads_ready(a.step) then return redis.error_reply(UPLOAD_INCOMPLETE) end
@@ -73,7 +76,10 @@ local step = get_step(a.stepId)
 if not step or step.workflowRunId ~= a.runId then return false end
 if step.status ~= 'running' and step.status ~= 'completed' then return false end
 if not run_owned(get_run(a.runId), a.workerId) then return false end
-if not uploads_ready({ a.output }) then return redis.error_reply(UPLOAD_INCOMPLETE) end
+-- a completed step keeps its output, so its upload is not looked at again
+if step.status == 'running' and not uploads_ready({ a.output }) then
+  return redis.error_reply(UPLOAD_INCOMPLETE)
+end
 if a.replay and step.status == 'running' and step.kind ~= 'function' then
   -- only a function step can be run again to recompute its output
   return cjson.encode({ refused = 'replay' })
