@@ -832,6 +832,7 @@ export class BackendCore implements Backend {
       data: typeof data === "string" ? data : undefined,
       dataUpload: typeof data === "object" ? data : undefined,
       idempotencyKey: params.idempotencyKey ?? undefined,
+      idemPeriodMs: DEFAULT_RUN_IDEMPOTENCY_PERIOD_MS,
     })) as { workflowRunIds?: unknown };
     // cjson encodes an empty table as an object
     return {

@@ -230,6 +230,15 @@ describe("a command the client sends twice", () => {
     expect(
       await plain.getSignalDelivery({ stepAttemptId: second?.id ?? "" }),
     ).toBeUndefined();
+    // an idempotency key is remembered for a day, not for ever
+    const again = { signal, data: "go", idempotencyKey: "k" };
+    await waitFor();
+    expect((await plain.sendSignal(again)).workflowRunIds).toHaveLength(2);
+    expect((await plain.sendSignal(again)).workflowRunIds).toHaveLength(2);
+    const [record] = await redis.keys(`{ow:${namespaceId}}:sigidem:*`);
+    const ttl = await redis.pttl(record ?? "");
+    expect(ttl).toBeGreaterThan(23 * 3_600_000);
+    expect(ttl).toBeLessThanOrEqual(24 * 3_600_000);
     await backend.stop();
     await plain.stop();
   });
@@ -284,6 +293,33 @@ describe("a command the client sends twice", () => {
     expect(await plain.getWorkflowRun({ workflowRunId: run.id })).toMatchObject(
       { status: "running", workerId, attempts: 2 },
     );
+    await backend.stop();
+    await plain.stop();
+  });
+
+  test("a heartbeat does not lengthen a lease taken since", async () => {
+    const namespaceId = randomUUID();
+    const plain = createBackend({ redis, namespaceId });
+    const workerId = randomUUID();
+    const run = await plain.createWorkflowRun(newRun);
+    await plain.claimWorkflowRun({ workerId, leaseDurationMs: 30_000 });
+    const backend = resending("owExtendLease", { namespaceId }, async () => {
+      await plain.sleepWorkflowRun({
+        workflowRunId: run.id,
+        workerId,
+        availableAt: new Date(Date.now() - 5000),
+      });
+      await plain.claimWorkflowRun({ workerId, leaseDurationMs: 1000 });
+    });
+
+    await backend.extendWorkflowRunLease({
+      workflowRunId: run.id,
+      workerId,
+      leaseDurationMs: 600_000,
+    });
+
+    const stored = await plain.getWorkflowRun({ workflowRunId: run.id });
+    expect(stored?.availableAt?.getTime()).toBeLessThan(Date.now() + 60_000);
     await backend.stop();
     await plain.stop();
   });

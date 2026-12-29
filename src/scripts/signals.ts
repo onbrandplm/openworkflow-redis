@@ -3,7 +3,7 @@ export const SIGNAL_SCRIPTS: Record<string, string> = {
   // Deliver a signal to every step attempt waiting for it, at most once per
   // step attempt, and wake the runs. Chunked data is staged once by the
   // client (dataUpload) and copied to each delivery.
-  // { signal, data?, dataUpload?, idempotencyKey? } -> { workflowRunIds: [...] }
+  // { signal, data?, dataUpload?, idempotencyKey?, idemPeriodMs } -> { workflowRunIds: [...] }
   owSendSignal: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
@@ -51,6 +51,8 @@ for _, run_id in ipairs(delivered) do
   end
   if idem then redis.call('SADD', idem, run_id) end
 end
+-- the key is remembered as long as a run's idempotency key is: one day
+if idem and #delivered > 0 then redis.call('PEXPIRE', idem, a.idemPeriodMs) end
 local reply = cjson.encode({ workflowRunIds = delivered, n = #delivered })
 op_done(a, reply)
 return reply

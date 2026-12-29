@@ -71,7 +71,8 @@ has the same one.
   by retention in the meantime is remembered for 60 seconds, without its
   payloads, and is not created again. The same holds for a create that an
   idempotency key answered with an earlier run.
-- **Sleeping, completing, failing or rescheduling a run.** A repeat returns the
+- **Sleeping, completing, failing or rescheduling a run, or extending its
+  lease.** A repeat returns the
   run as it is now and writes nothing, even if the same worker slot has claimed
   the run again since.
 - **Sending a signal.** A repeat returns the first answer and delivers to
@@ -86,7 +87,7 @@ has the same one.
   repeat does nothing.
 
 Operation ids are kept for 60 seconds, one small key per claim that leased a
-run, per run transition, per signal and per schedule change. A repeat that arrives later than that
+run, per run transition, per heartbeat, per signal and per schedule change. A repeat that arrives later than that
 is not recognised as one. One case still reports an error after succeeding: a
 repeated call that finished a run which retention removed in the same step,
 when that run was created more than 60 seconds earlier. The stored state is
@@ -119,8 +120,11 @@ Not bounded by retention:
 
 - Runs that never finish (pending, sleeping, waiting on a signal with no
   timeout).
-- Signal idempotency records. Sending a signal with an idempotency key leaves a
-  small record that is never removed.
+- Signal idempotency records, for one day. Sending a signal with an
+  idempotency key leaves a small record of the runs it reached. For 24 hours a
+  send with the same signal name and key returns those runs and delivers
+  nothing; after that it is a new send. The SQL backends keep the record for
+  as long as the signal row exists.
 - Runs that finished while the retention option was unset. Setting the option
   later does not go back for them.
 

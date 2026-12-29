@@ -118,9 +118,15 @@ return cjson.encode(reply)
   owExtendLease: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
+-- sent again after it already extended: leave a lease taken since as it is
+if op_seen(a) then
+  local current = get_run(a.id)
+  return current and cjson.encode(current) or false
+end
 local run = get_run(a.id)
 if not run_owned(run, a.workerId) then return false end
 update_run(a.id, run, { availableAt = ms(now + a.leaseMs) }, now)
+op_done(a)
 return cjson.encode(run)
 `,
 
