@@ -12,10 +12,8 @@ import { SCRIPTS } from "../scripts/index.js";
 export class UpstashExecutor implements RedisExecutor {
   private readonly redis: Redis;
   private readonly shas = new Map<string, string>();
-  /** Scripts whose source is being sent right now. */
-  private readonly loading = new Map<string, Promise<unknown>>();
-  /** When each script's source was last sent. */
-  private readonly loadedAt = new Map<string, number>();
+  /** Scripts sent to the server by this executor, by hash. */
+  private readonly loads = new Map<string, Promise<void>>();
 
   constructor(redis: Redis) {
     this.redis = redis;
@@ -34,23 +32,22 @@ export class UpstashExecutor implements RedisExecutor {
       this.shas.set(name, sha);
     }
     const textArgs = args.map(String);
-    const started = performance.now();
+    // Loading is harmless to repeat, running is not. So the script is put on
+    // the server before its first run, and a run is only repeated when it is
+    // certain that it did not happen.
+    await this.load(sha, script.lua);
     let reply: unknown;
     try {
       reply = await this.redis.evalsha(sha, keys, textArgs);
     } catch (error) {
-      // Only a call that could not have run is sent again. One whose
-      // response was lost may have done its work, and repeating a claim
-      // would lease runs that nobody then executes.
-      if (await this.missedCache(sha, started, error)) {
-        reply = await this.load(sha, () =>
-          this.redis.eval(script.lua, keys, textArgs),
-        );
-      } else if (this.loadedSince(sha, started)) {
-        reply = await this.redis.evalsha(sha, keys, textArgs);
-      } else {
-        throw error;
-      }
+      // A failed run whose script is on the server may have done its work
+      // and lost the response; repeating a claim would lease runs that
+      // nobody then executes. It is repeated only if the script was gone
+      // (restart, SCRIPT FLUSH).
+      if (!(await this.wasMissing(sha, error))) throw error;
+      this.loads.delete(sha);
+      await this.load(sha, script.lua);
+      reply = await this.redis.evalsha(sha, keys, textArgs);
     }
     // the client deserializes replies unless told not to; accept both
     return typeof reply === "string"
@@ -58,52 +55,37 @@ export class UpstashExecutor implements RedisExecutor {
       : (reply ?? null);
   }
 
+  /** Put a script on the server, once per executor and hash. */
+  private load(sha: string, lua: string): Promise<void> {
+    let loading = this.loads.get(sha);
+    if (!loading) {
+      loading = this.redis.exec(["SCRIPT", "LOAD", lua]).then(
+        () => undefined,
+        (error: unknown) => {
+          this.loads.delete(sha);
+          throw error;
+        },
+      );
+      this.loads.set(sha, loading);
+    }
+    return loading;
+  }
+
   /**
-   * Whether a failed EVALSHA failed because the script is not on the server
-   * (first use, restart, SCRIPT FLUSH). Servers and proxies word that error
-   * differently, so when the message does not say, ask the server.
+   * Whether a failed EVALSHA failed because the script was not on the
+   * server. Servers and proxies word that error differently, so when the
+   * message does not say, ask the server.
    */
-  private async missedCache(
-    sha: string,
-    started: number,
-    error: unknown,
-  ): Promise<boolean> {
+  private async wasMissing(sha: string, error: unknown): Promise<boolean> {
     if (error instanceof Error && error.message.includes("NOSCRIPT")) {
       return true;
     }
-    // another call is loading it, or loaded it while this one was in flight
-    const loading = this.loading.get(sha);
-    if (loading) {
-      await loading.catch(ignore);
-      return false;
-    }
-    if (this.loadedSince(sha, started)) return false;
     const [cached] = await this.redis.exec<Array<number>>([
       "SCRIPT",
       "EXISTS",
       sha,
     ]);
     return Number(cached) !== 1;
-  }
-
-  /** Whether a load of this script finished after the given moment. */
-  private loadedSince(sha: string, moment: number): boolean {
-    return (this.loadedAt.get(sha) ?? -1) >= moment;
-  }
-
-  /** Send the script source, and let concurrent calls know it is on its way. */
-  private async load(
-    sha: string,
-    send: () => Promise<unknown>,
-  ): Promise<unknown> {
-    const sending = send();
-    this.loading.set(sha, sending);
-    try {
-      return await sending;
-    } finally {
-      this.loading.delete(sha);
-      this.loadedAt.set(sha, performance.now());
-    }
   }
 
   async batch(commands: Array<RedisCommand>): Promise<Array<unknown>> {
@@ -119,8 +101,4 @@ export class UpstashExecutor implements RedisExecutor {
   async close(): Promise<void> {
     // HTTP: nothing to release
   }
-}
-
-function ignore(): void {
-  // the call that sent the source reports its own failure
 }

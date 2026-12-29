@@ -38,6 +38,47 @@ const sleep = (ms: number): Promise<void> =>
 
 const empty: ClaimManyResult = { runs: [], nextAvailableAt: null, now: 0 };
 
+/**
+ * A stand-in for the REST client with a script cache. A call tagged
+ * "lose" runs the script and then fails, like a lost response.
+ */
+function fakeUpstash(options: { noscript?: boolean } = {}) {
+  const state = { cached: false, executions: 0, loads: 0 };
+  const client = {
+    evalsha: async (_sha: string, _keys: unknown, args: Array<string>) => {
+      const wasCached = state.cached;
+      await sleep(5);
+      if (!wasCached) {
+        throw new Error(
+          options.noscript
+            ? "NOSCRIPT No matching script"
+            : "upstream returned an empty body",
+        );
+      }
+      state.executions++;
+      if (args[1] === "lose") throw new Error("socket hang up");
+      return '{"ok":true}';
+    },
+    eval: () => Promise.reject(new Error("the source is never sent")),
+    exec: async (command: Array<string>) => {
+      if (command[1] === "LOAD") {
+        state.loads++;
+        // on the server at once; the response takes a while
+        state.cached = true;
+        await sleep(30);
+        return "sha";
+      }
+      await sleep(5);
+      return [state.cached ? 1 : 0];
+    },
+  };
+  // safety: the executor uses only these three methods.
+  const executor = new UpstashExecutor(client as unknown as UpstashRedis);
+  const call = (tag = "{}"): Promise<unknown> =>
+    executor.run("owNow", ["{ow:x}"], ["{}", tag]);
+  return { state, call };
+}
+
 describe("pull request review", () => {
   const redis = createRedis();
 
@@ -321,60 +362,37 @@ describe("pull request review", () => {
     expect(parts.map((part) => part.slice(1)).join("")).toBe(text);
   });
 
-  test("concurrent calls that both miss the script cache both succeed", async () => {
-    let cached = false;
-    let sources = 0;
-    const fake = {
-      evalsha: async () => {
-        const wasCached = cached;
-        await sleep(5);
-        if (!wasCached) throw new Error("upstream returned an empty body");
-        return '{"ok":true}';
-      },
-      eval: async () => {
-        sources++;
-        await sleep(5);
-        cached = true;
-        return '{"ok":true}';
-      },
-      exec: async () => {
-        await sleep(5);
-        return [cached ? 1 : 0];
-      },
-    };
-    // safety: the executor uses only these three methods.
-    const executor = new UpstashExecutor(fake as unknown as UpstashRedis);
-    const call = (): Promise<unknown> =>
-      executor.run("owNow", ["{ow:x}"], ["{}", "{}"]);
+  test("concurrent first calls load a script once and each run once", async () => {
+    const { state, call } = fakeUpstash();
     expect(await Promise.all([call(), call(), call()])).toEqual([
       { ok: true },
       { ok: true },
       { ok: true },
     ]);
-    expect(sources).toBeGreaterThanOrEqual(1);
+    expect(state.loads).toBe(1);
+    expect(state.executions).toBe(3);
   });
 
-  test("a failed call whose script is cached is not run a second time", async () => {
-    // the response may have been lost after the script ran: running it again
-    // could, for a claim, lease a second batch of runs
-    let executions = 0;
-    const fake = {
-      evalsha: () => {
-        executions++;
-        return Promise.reject(new Error("socket hang up"));
-      },
-      eval: () => {
-        executions++;
-        return Promise.resolve('{"ok":true}');
-      },
-      exec: () => Promise.resolve([1]),
-    };
-    // safety: the executor uses only these three methods.
-    const executor = new UpstashExecutor(fake as unknown as UpstashRedis);
-    await expect(
-      executor.run("owNow", ["{ow:x}"], ["{}", "{}"]),
-    ).rejects.toThrow("socket hang up");
-    expect(executions).toBe(1);
+  test.each([true, false])(
+    "a script flushed from the server is loaded again (NOSCRIPT reported: %s)",
+    async (noscript) => {
+      const { state, call } = fakeUpstash({ noscript });
+      await call();
+      state.cached = false;
+      expect(await call()).toEqual({ ok: true });
+      expect(state.loads).toBe(2);
+      expect(state.executions).toBe(2);
+    },
+  );
+
+  test("a call that ran but lost its response is not run again, even while another call loads the script", async () => {
+    // for a claim, running it again would lease a second batch of runs
+    const { state, call } = fakeUpstash();
+    const first = call(); // loads the script; its response is still pending
+    await sleep(10);
+    await expect(call("lose")).rejects.toThrow("socket hang up");
+    await first;
+    expect(state.executions).toBe(2); // one each
   });
 
   test("a schedule id that looks like another schedule's chunk key does not collide", async () => {

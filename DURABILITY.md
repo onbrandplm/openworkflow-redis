@@ -168,10 +168,11 @@ difference.
 - **Not verified against Upstash.** The REST transport was tested against a
   local REST proxy in front of Redis 7. Behaviour on Upstash's service,
   including `TIME` and `PUBLISH` inside scripts and how a missing script is
-  reported, has not been tested. When `EVALSHA` fails without saying why,
-  the transport asks whether the script is loaded and sends the source if it
-  is not, at the cost of two extra requests. A failed call whose script is
-  loaded is not sent again, because it may already have run.
+  reported, has not been tested. Each script is sent to the server once
+  before its first use. If a later call fails and the script is no longer on
+  the server (restart, `SCRIPT FLUSH`), it is sent again and the call
+  repeated. A failed call whose script is on the server is not repeated,
+  because it may already have run; the error goes to the caller.
 - **Durability** on a hosted service is whatever that service provides. Read
   its documentation with the sections above in mind.
 
