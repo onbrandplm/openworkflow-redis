@@ -29,6 +29,9 @@ for _ = 1, 10 do
   end
 end
 
+-- how many more expired runs this claim may fail while looking for work
+local expired_budget = 1000
+
 -- the next run to claim: pending before running, then by availableAt, then createdAt
 local function next_claimable()
   for _, queue in ipairs({ P .. ':claim:pending', P .. ':claim:running' }) do
@@ -43,7 +46,11 @@ local function next_claimable()
           redis.call('ZREM', queue, id)
           stale = true
         elseif run.deadlineAt and tonumber(run.deadlineAt) <= now then
-          -- past its deadline and beyond what the sweep above got to
+          -- Past its deadline and beyond what the sweep above got to: fail
+          -- it instead of claiming it, a bounded number per claim. Past that
+          -- the claim stops, and the next poll carries on.
+          if expired_budget <= 0 then return nil, nil end
+          expired_budget = expired_budget - 1
           fail_expired(id, run)
           stale = true
         elseif not best_run or tonumber(run.createdAt) < tonumber(best_run.createdAt) then

@@ -158,6 +158,32 @@ describe("pull request review", () => {
     await backend.stop();
   });
 
+  test("one claim fails a bounded number of expired runs and leaves the rest for later", async () => {
+    const backend = createBackend({ redis });
+    const past = new Date(Date.now() - 1000);
+    const expired = 2300;
+    for (let start = 0; start < expired; start += 50) {
+      await Promise.all(
+        Array.from({ length: Math.min(50, expired - start) }, () =>
+          backend.createWorkflowRun({ ...newRun, deadlineAt: past }),
+        ),
+      );
+    }
+    const valid = await backend.createWorkflowRun(newRun);
+    const claim = (): Promise<unknown> =>
+      backend
+        .claimWorkflowRun({ workerId: randomUUID(), leaseDurationMs: 30_000 })
+        .then((run) => run?.id ?? null);
+
+    // 1000 by the sweep and 1000 more while looking for work, then it stops
+    expect(await claim()).toBeNull();
+    expect((await backend.countWorkflowRuns()).failed).toBe(2000);
+    // the next poll finishes the cleanup and reaches the valid run
+    expect(await claim()).toBe(valid.id);
+    expect((await backend.countWorkflowRuns()).failed).toBe(expired);
+    await backend.stop();
+  });
+
   test("the rerun step listing can leave payloads out", async () => {
     const namespaceId = randomUUID();
     const backend = createBackend({ redis, namespaceId });
