@@ -5,8 +5,13 @@ export const SCHEDULE_SCRIPTS: Record<string, string> = {
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
 local s = a.schedule
-if not uploads_ready(s) then return redis.error_reply(UPLOAD_INCOMPLETE) end
 local key = P .. ':sched:' .. s.id
+-- sent again after it already took effect: the schedule as it is now
+if op_seen(a) then
+  local current = hgetall(key)
+  return current and cjson.encode(current) or false
+end
+if not uploads_ready(s) then return redis.error_reply(UPLOAD_INCOMPLETE) end
 local existing = hgetall(key)
 if existing then
   local changes = {
@@ -22,6 +27,7 @@ if existing then
   end
   apply(key, existing, changes)
   if existing.nextRunAt then redis.call('ZADD', P .. ':scheds:due', existing.nextRunAt, s.id) end
+  op_done(a)
   return cjson.encode(existing)
 end
 local created = {}
@@ -31,6 +37,7 @@ s.updatedAt = ms(now)
 apply(key, created, s)
 redis.call('ZADD', P .. ':scheds:all', created.createdAt, s.id)
 redis.call('ZADD', P .. ':scheds:due', created.nextRunAt, s.id)
+op_done(a)
 return cjson.encode(created)
 `,
 
@@ -61,6 +68,11 @@ return rows_reply(rows)
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
 local key = P .. ':sched:' .. a.id
+-- sent again after it already took effect: the schedule as it is now
+if op_seen(a) then
+  local current = hgetall(key)
+  return current and cjson.encode(current) or false
+end
 local schedule = hgetall(key)
 if not schedule then return false end
 if schedule.cron ~= a.cron or schedule.timezone ~= a.timezone then
@@ -74,6 +86,7 @@ if (schedule.nextRunAt == nil) == a.wasPaused then
     redis.call('ZREM', P .. ':scheds:due', a.id)
   end
 end
+op_done(a)
 return cjson.encode(schedule)
 `,
 
@@ -81,9 +94,12 @@ return cjson.encode(schedule)
   owDeleteSchedule: String.raw`
 local a = cjson.decode(ARGV[1])
 local key = P .. ':sched:' .. a.id
+-- sent again after it already deleted: leave a schedule registered since
+if op_seen(a) then return false end
 delete_record(key, hgetall(key))
 redis.call('ZREM', P .. ':scheds:all', a.id)
 redis.call('ZREM', P .. ':scheds:due', a.id)
+op_done(a)
 return false
 `,
 
@@ -110,6 +126,9 @@ return rows_reply(rows)
   owEnqueueScheduled: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
+-- sent again after it already enqueued: the count it reported then
+local seen = op_seen(a)
+if seen then return seen end
 local count = 0
 for _, item in ipairs(a.items) do
   local key = P .. ':sched:' .. item.id
@@ -137,6 +156,7 @@ for _, item in ipairs(a.items) do
     count = count + 1
   end
 end
+op_done(a, cjson.encode(count))
 return cjson.encode(count)
 `,
 

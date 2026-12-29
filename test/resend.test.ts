@@ -22,6 +22,9 @@ const newRun: CreateWorkflowRunParams = {
   deadlineAt: null,
 };
 
+const get = (backend: BackendCore) =>
+  backend.getWorkflowSchedule({ workflowScheduleId: "s" });
+
 /**
  * Both Redis clients send a command again when its reply was lost: ioredis
  * after a reconnect, the REST client on a failed request. Either way the
@@ -247,7 +250,8 @@ describe("a command the client sends twice", () => {
     await backend.sleepWorkflowRun({
       workflowRunId: run.id,
       workerId,
-      availableAt: new Date(),
+      // already due, even if the Redis clock runs a little behind this one
+      availableAt: new Date(Date.now() - 5000),
     });
 
     expect(await plain.getWorkflowRun({ workflowRunId: run.id })).toMatchObject(
@@ -272,7 +276,8 @@ describe("a command the client sends twice", () => {
     await backend.rescheduleWorkflowRunAfterFailedStepAttempt({
       workflowRunId: run.id,
       workerId,
-      availableAt: new Date(),
+      // already due, even if the Redis clock runs a little behind this one
+      availableAt: new Date(Date.now() - 5000),
       error: { message: "step failed" },
     });
 
@@ -314,6 +319,116 @@ describe("a command the client sends twice", () => {
     });
     expect(failed.status).toBe("failed");
     await plain.stop();
+  });
+
+  describe("schedules", () => {
+    const schedule = {
+      id: "s",
+      workflowName: "wf",
+      input: null,
+      cron: "* * * * *",
+      timezone: "UTC",
+    };
+
+    test("an upsert does not overwrite a newer one", async () => {
+      const namespaceId = randomUUID();
+      const plain = createBackend({ redis, namespaceId });
+      const backend = resending(
+        "owUpsertSchedule",
+        { namespaceId },
+        async () => {
+          await plain.upsertWorkflowSchedule({
+            ...schedule,
+            cron: "0 0 1 1 *",
+          });
+        },
+      );
+
+      const reply = await backend.upsertWorkflowSchedule(schedule);
+
+      expect(reply.cron).toBe("0 0 1 1 *");
+      expect((await get(plain))?.cron).toBe("0 0 1 1 *");
+      await plain.stop();
+    });
+
+    test("an upsert with chunked input succeeds", async () => {
+      const options = {
+        namespaceId: randomUUID(),
+        maxPayloadBytes: 256,
+        oversizedPayload: "chunk" as const,
+      };
+      const input = "i".repeat(2000);
+
+      const reply = await resending(
+        "owUpsertSchedule",
+        options,
+      ).upsertWorkflowSchedule({ ...schedule, input });
+
+      expect(reply.input).toBe(input);
+    });
+
+    test("a pause does not undo a resume made since", async () => {
+      const namespaceId = randomUUID();
+      const plain = createBackend({ redis, namespaceId });
+      await plain.upsertWorkflowSchedule(schedule);
+      const backend = resending(
+        "owSetScheduleNext",
+        { namespaceId },
+        async () => {
+          await plain.pauseWorkflowSchedule({
+            workflowScheduleId: "s",
+            paused: false,
+          });
+        },
+      );
+
+      const reply = await backend.pauseWorkflowSchedule({
+        workflowScheduleId: "s",
+        paused: true,
+      });
+
+      expect(reply.nextRunAt).not.toBeNull();
+      expect((await get(plain))?.nextRunAt).not.toBeNull();
+      await plain.stop();
+    });
+
+    test("a delete does not remove a schedule registered again since", async () => {
+      const namespaceId = randomUUID();
+      const plain = createBackend({ redis, namespaceId });
+      await plain.upsertWorkflowSchedule(schedule);
+      const backend = resending(
+        "owDeleteSchedule",
+        { namespaceId },
+        async () => {
+          await plain.upsertWorkflowSchedule(schedule);
+        },
+      );
+
+      await backend.deleteWorkflowSchedule({ workflowScheduleId: "s" });
+
+      expect(await get(plain)).toMatchObject({ id: "s" });
+      expect(
+        (await plain.listWorkflowSchedules({})).data.map((row) => row.id),
+      ).toEqual(["s"]);
+      await plain.stop();
+    });
+
+    test("enqueueing due runs reports the runs the first execution made", async () => {
+      const namespaceId = randomUUID();
+      const plain = createBackend({ redis, namespaceId });
+      await plain.upsertWorkflowSchedule(schedule);
+
+      const count = await resending("owEnqueueScheduled", {
+        namespaceId,
+      }).enqueueScheduledRuns({
+        before: new Date(Date.now() + 120_000),
+        limit: 10,
+      });
+
+      expect(count).toBe(1);
+      expect((await plain.countWorkflowRuns()).pending).toBe(1);
+      await plain.stop();
+    });
   });
 
   test("chunked payloads survive every command being sent twice", async () => {

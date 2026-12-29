@@ -77,12 +77,16 @@ has the same one.
 - **Sending a signal.** A repeat returns the first answer and delivers to
   nobody, including waiters that registered since, with or without an
   idempotency key.
+- **Registering, pausing, resuming or deleting a schedule.** A repeat returns
+  the schedule as it is now and writes nothing, so it cannot overwrite a newer
+  change or delete a schedule registered again since. Enqueueing due runs
+  reports the same count both times.
 - **Chunk parts** are stored by index, so a repeated part is stored once.
 - **Everything else** checks the state it expects before writing, so the
   repeat does nothing.
 
 Operation ids are kept for 60 seconds, one small key per claim that leased a
-run, per run transition and per signal. A repeat that arrives later than that
+run, per run transition, per signal and per schedule change. A repeat that arrives later than that
 is not recognised as one. One case still reports an error after succeeding: a
 repeated call that finished a run which retention removed in the same step,
 when that run was created more than 60 seconds earlier. The stored state is
