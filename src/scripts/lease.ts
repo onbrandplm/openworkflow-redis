@@ -38,33 +38,34 @@ local aging = RET.aging or {}
 local rate = tonumber(aging.rate) or 0
 local cap = tonumber(aging.max) or 300
 
--- raise runs that have waited their maxAge, a bounded number per claim
-for _, id in ipairs(redis.call('ZRANGEBYSCORE', P .. ':claim:boost', '-inf', now, 'LIMIT', 0, 100)) do
-  redis.call('ZREM', P .. ':claim:boost', id)
-  local run = get_run(id)
-  if run and ACTIVE[run.status] and run.availableAt and not run.boostedTo then
-    local level = level_of(run)
-    if level < cap then
-      apply(rkey(id), run, { boostedTo = ms(cap) })
-      index_run(id, run.status, run, level)
+-- raise runs that have waited their maxAge before any work is chosen, so a
+-- raised run is never passed over; a bounded number per claim
+for _ = 1, 10 do
+  local due = redis.call('ZRANGEBYSCORE', P .. ':claim:boost', '-inf', now, 'LIMIT', 0, 100)
+  if #due == 0 then break end
+  for _, id in ipairs(due) do
+    redis.call('ZREM', P .. ':claim:boost', id)
+    local run = get_run(id)
+    if run and ACTIVE[run.status] and run.availableAt and not run.boostedTo then
+      local level = level_of(run)
+      if level < cap then
+        apply(rkey(id), run, { boostedTo = ms(cap) })
+        index_run(id, run.status, run, level)
+      end
     end
   end
 end
 
--- the levels in use, highest first; one whose queues are empty is dropped
+-- the levels in use, highest first, Normal among them
 local levels = {}
 local seen_normal = false
 for _, member in ipairs(redis.call('ZREVRANGE', P .. ':claim:levels', 0, -1)) do
   local level = tonumber(member)
-  if redis.call('ZCARD', claim_queue('pending', level)) + redis.call('ZCARD', claim_queue('running', level)) == 0 then
-    redis.call('ZREM', P .. ':claim:levels', member)
-  else
-    if level < NORMAL and not seen_normal then
-      levels[#levels + 1] = NORMAL
-      seen_normal = true
-    end
-    levels[#levels + 1] = level
+  if level < NORMAL and not seen_normal then
+    levels[#levels + 1] = NORMAL
+    seen_normal = true
   end
+  levels[#levels + 1] = level
 end
 if not seen_normal then levels[#levels + 1] = NORMAL end
 
@@ -103,19 +104,46 @@ local function head_of(queue)
   end
 end
 
+-- What head_of found, by queue, kept for the claims of this batch: a queue
+-- is read again only after a run was claimed from it. false = nothing due.
+local heads = {}
+-- the levels that may still have due work, highest first
+local live = levels
+
+local function cached_head(queue)
+  local head = heads[queue]
+  if head == nil then
+    local budget = expired_budget
+    local id, run = head_of(queue)
+    if expired_budget ~= budget then
+      -- failing a run can wake its parent in another queue: read all again
+      heads = {}
+      live = levels
+    end
+    head = id and { id, run } or false
+    heads[queue] = head
+  end
+  return head
+end
+
 -- The next run to claim: highest effective priority; at equal priority a
 -- run never claimed before a resumed one, then by availableAt, then
 -- createdAt. A level's effective priority grows with how long its head has
 -- waited, up to the cap; the head of a queue has waited longest.
 local function next_claimable()
-  local best, best_run, best_rank = nil, nil, nil
-  for _, level in ipairs(levels) do
+  local best, best_run, best_rank, best_queue = nil, nil, nil, nil
+  local idle = false
+  for _, level in ipairs(live) do
     -- levels come highest first: nothing lower can reach a level above the cap
     if best and (rate == 0 or best_rank[1] > cap) then break end
-    for order, queue in ipairs({ 'pending', 'running' }) do
-      local id, run = head_of(claim_queue(queue, level))
+    local found = false
+    for order, name in ipairs({ 'pending', 'running' }) do
+      local queue = claim_queue(name, level)
+      local head = cached_head(queue)
       if exhausted then return nil, nil end
-      if id then
+      if head then
+        found = true
+        local id, run = head[1], head[2]
         local effective = level
         if rate > 0 and level < cap then
           effective = math.min(cap, level + rate * (now - tonumber(run.availableAt)) / 1000)
@@ -130,12 +158,24 @@ local function next_claimable()
             end
           end
         end
-        if better then best, best_run, best_rank = id, run, rank end
+        if better then best, best_run, best_rank, best_queue = id, run, rank, queue end
         -- without aging the first run found at the highest level is the one
         if rate == 0 then break end
       end
     end
+    if not found then idle = true end
   end
+  if idle then
+    -- leave out the levels with nothing due for the rest of this batch
+    local still = {}
+    for _, level in ipairs(live) do
+      if heads[claim_queue('pending', level)] ~= false or heads[claim_queue('running', level)] ~= false then
+        still[#still + 1] = level
+      end
+    end
+    live = still
+  end
+  if best_queue then heads[best_queue] = nil end
   return best, best_run
 end
 
@@ -179,18 +219,22 @@ after_claim(now)
 
 local reply = { runs = claimed, n = #claimed, now = now }
 -- the next moment a claim could find work, or a deadline has to be enforced
-local heads = { P .. ':runs:deadline' }
-for _, level in ipairs(levels) do
-  heads[#heads + 1] = claim_queue('pending', level)
-  heads[#heads + 1] = claim_queue('running', level)
-end
-for _, queue in ipairs(heads) do
+local function earliest(queue)
   local head = redis.call('ZRANGE', queue, 0, 0, 'WITHSCORES')
-  if #head > 0 then
-    local score = tonumber(head[2])
-    if not reply.nextAvailableAt or score < reply.nextAvailableAt then
-      reply.nextAvailableAt = score
-    end
+  if #head == 0 then return false end
+  local score = tonumber(head[2])
+  if not reply.nextAvailableAt or score < reply.nextAvailableAt then
+    reply.nextAvailableAt = score
+  end
+  return true
+end
+earliest(P .. ':runs:deadline')
+for _, level in ipairs(levels) do
+  local pending = earliest(claim_queue('pending', level))
+  local running = earliest(claim_queue('running', level))
+  -- a level with nothing queued is no longer in use
+  if level ~= NORMAL and not pending and not running then
+    redis.call('ZREM', P .. ':claim:levels', ms(level))
   end
 end
 return cjson.encode(reply)

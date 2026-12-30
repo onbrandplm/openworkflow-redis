@@ -51,7 +51,7 @@ import type {
 
 import { ClaimBatcher } from "./claim.js";
 import type { ClaimManyResult, ClaimRequest } from "./claim.js";
-import type { RedisExecutor } from "./executor.js";
+import type { RedisCommand, RedisExecutor } from "./executor.js";
 import { keys } from "./keys.js";
 import type { Keys } from "./keys.js";
 import { RunPriority, RunRules } from "./options.js";
@@ -312,32 +312,70 @@ export class BackendCore implements Backend {
         const { [field]: _dropped, ...rest } = resolved;
         resolved = rest;
       } else if (value.startsWith(CHUNK_MARKER_PREFIX)) {
-        const count = Number(value.slice(CHUNK_MARKER_PREFIX.length));
-        const parts: Array<string> = [];
-        for (let index = 0; index < count; index++) {
-          const [part] = await this.executor.batch([
-            ["HGET", this.keys.chunk(recordKey, field), index],
-          ]);
-          if (typeof part !== "string") {
-            if (missing === "throw") {
-              throw new TypeError(
-                `Chunk ${String(index)} of "${field}" is missing; the record was removed while it was being read`,
-              );
-            }
-            parts.length = 0;
-            break;
-          }
-          parts.push(part);
-        }
-        if (parts.length === count) {
-          resolved = { ...resolved, [field]: joinParts(parts) };
-        } else {
+        const text = await this.readChunks(recordKey, field, value, missing);
+        if (text === null) {
           const { [field]: _gone, ...rest } = resolved;
           resolved = rest;
+        } else {
+          resolved = { ...resolved, [field]: text };
         }
       }
     }
     return resolved;
+  }
+
+  /**
+   * Fetch a chunked field, one part per request. The parts of a field can be
+   * replaced between two requests (a pending run's input, by a create with
+   * its idempotency key), so the upload the parts belong to is read with the
+   * first and the last part: if it changed, or a part is gone, the field is
+   * read again from the record.
+   * @param recordKey - Key of the record hash
+   * @param field - Payload field
+   * @param marker - The field's value in the record: a chunk marker
+   * @param missing - What to do when the record was removed meanwhile
+   * @returns JSON text, or null when the value is gone
+   */
+  private async readChunks(
+    recordKey: string,
+    field: string,
+    marker: string,
+    missing: "throw" | "null",
+  ): Promise<string | null> {
+    const chunkKey = this.keys.chunk(recordKey, field);
+    let current = marker;
+    for (let attempt = 0; attempt <= CHUNK_READ_RETRIES; attempt++) {
+      // replaced by a value small enough to be stored inline
+      if (!current.startsWith(CHUNK_MARKER_PREFIX)) {
+        return current === REPLAY_MARKER ? null : current;
+      }
+      const count = Number(current.slice(CHUNK_MARKER_PREFIX.length));
+      const parts: Array<string> = [];
+      let first: unknown = null;
+      let last: unknown = null;
+      for (let index = 0; index < count; index++) {
+        const commands: Array<RedisCommand> = [["HGET", chunkKey, index]];
+        if (index === 0 || index === count - 1) {
+          commands.push(["HGET", chunkKey, "id"]);
+        }
+        const [part, upload] = await this.executor.batch(commands);
+        if (index === 0) first = upload ?? null;
+        if (index === count - 1) last = upload ?? null;
+        if (typeof part !== "string") break;
+        parts.push(part);
+      }
+      if (parts.length === count && first === last) return joinParts(parts);
+      const [stored] = await this.executor.batch([["HGET", recordKey, field]]);
+      // the record was removed while it was being read
+      if (typeof stored !== "string") break;
+      current = stored;
+    }
+    if (missing === "throw") {
+      throw new TypeError(
+        `A chunk of "${field}" is missing; the record was removed or kept changing while it was being read`,
+      );
+    }
+    return null;
   }
 
   /**
@@ -446,6 +484,7 @@ export class BackendCore implements Backend {
     params: Readonly<CreateWorkflowRunParams>,
   ):
     | NonNullable<ResolvedRunRules["idem"]>
+    | Omit<NonNullable<ResolvedRunRules["idem"]>, "ttlMs">
     | { legacy: true; periodMs: number; cutoff: number } {
     const { idem } = this.rules.for(params.workflowName);
     if (!idem) {
@@ -457,9 +496,11 @@ export class BackendCore implements Backend {
         cutoff: Date.now() - DEFAULT_RUN_IDEMPOTENCY_PERIOD_MS,
       };
     }
+    // a child's key holds for as long as the child exists, so a parent step
+    // that retries late still finds it: no ttl of its own
     return params.parentStepAttemptId === null
       ? idem
-      : { ttlMs: idem.ttlMs, scope: "all", strategy: "returnExisting" };
+      : { scope: "all", strategy: "returnExisting" };
   }
 
   async getWorkflowRun(
@@ -1015,6 +1056,7 @@ export class BackendCore implements Backend {
       expectNext: row["nextRunAt"],
       cron: row["cron"],
       timezone: row["timezone"],
+      workflowName: row["workflowName"],
       next: toMs(
         nextScheduleOccurrence(
           { cron: row["cron"] ?? "", timezone: row["timezone"] ?? "" },
@@ -1040,6 +1082,9 @@ export class BackendCore implements Backend {
     await this.executor.close();
   }
 }
+
+/** How often a chunked field is read again when it is replaced meanwhile. */
+const CHUNK_READ_RETRIES = 5;
 
 /** How often a schedule change is retried when it is modified concurrently. */
 const SCHEDULE_RETRIES = 5;

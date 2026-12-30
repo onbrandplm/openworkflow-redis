@@ -60,8 +60,9 @@ local function remove_run(id)
       if redis.call('GET', ik) == id then
         local left = redis.call('PTTL', ik)
         if run.parentStepAttemptId or not run.idemTtlMs or left <= 0 then
-          -- a child's key is only ever used by its parent's step; without
-          -- idempotency rules the key goes with the run, as before them
+          -- a child's key is only ever used by its parent's step, and holds
+          -- for as long as the child exists; without idempotency rules the
+          -- key goes with the run, as before them
           redis.call('DEL', ik)
         elseif left > keep_ms then
           keep_ms = left

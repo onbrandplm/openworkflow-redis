@@ -122,7 +122,7 @@ return rows_reply(rows)
   // Enqueue one run per due schedule and advance it, skipping schedules
   // another dispatcher already advanced or whose definition changed since
   // "next" was computed from it.
-  // { before, namespaceId, items: [{ id, expectNext, cron, timezone, next, runId, priority?, maxAgeMs? }] } -> count
+  // { before, namespaceId, items: [{ id, expectNext, cron, timezone, workflowName, next, runId, priority?, maxAgeMs? }] } -> count
   owEnqueueScheduled: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
@@ -134,7 +134,9 @@ for _, item in ipairs(a.items) do
   local key = P .. ':sched:' .. item.id
   local schedule = hgetall(key)
   if schedule and schedule.nextRunAt == item.expectNext
-    and schedule.cron == item.cron and schedule.timezone == item.timezone then
+    and schedule.cron == item.cron and schedule.timezone == item.timezone
+    -- the priority sent with the item belongs to the workflow it was read with
+    and (item.workflowName == nil or schedule.workflowName == item.workflowName) then
     redis.call('HSET', key, 'nextRunAt', item.next, 'updatedAt', a.before)
     redis.call('ZADD', P .. ':scheds:due', item.next, item.id)
     local run = {

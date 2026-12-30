@@ -83,6 +83,9 @@ local function apply(key, rec, changes)
         local chunk_key = ckey(key, field)
         redis.call('RENAME', P .. ':stage:' .. v.upload, chunk_key)
         redis.call('PERSIST', chunk_key)
+        -- names this upload: a reader that sees it change while fetching the
+        -- parts knows the value was replaced under it
+        redis.call('HSET', chunk_key, 'id', v.upload)
         v = '@chunks:' .. ms(tonumber(v.count))
       end
       rec[field] = v
@@ -254,7 +257,8 @@ end
 
 on_finish = function(id, run, now)
   -- the idempotency lifetime starts now, if a finished run counts at all
-  if run.idempotencyKey and run.idemTtlMs then
+  -- a child's key has no lifetime of its own: it goes when the child does
+  if run.idempotencyKey and run.idemTtlMs and not run.parentStepAttemptId then
     local ik = idem_key(run.workflowName, run.idempotencyKey)
     if redis.call('GET', ik) == id then
       local scope = IDEM_SCOPE[run.idemScope or 'all'] or IDEM_SCOPE.all
@@ -310,6 +314,27 @@ local function insert_run(r, now, idem)
     local existing_id = redis.call('GET', ik)
     -- the run, or what was kept of it if retention removed it
     local existing = existing_id and made_run(existing_id)
+    if existing and not existing.idemScope and redis.call('EXISTS', rkey(existing.id)) == 1 then
+      -- created before these rules covered its workflow, with a key that
+      -- runs out a day after creation: bring it under the rules
+      local changes = { idemScope = idem.scope }
+      if idem.ttlMs then changes.idemTtlMs = ms(idem.ttlMs) end
+      apply(rkey(existing.id), existing, changes)
+      if not TERMINAL[existing.status] then
+        redis.call('PERSIST', ik)
+      else
+        local left = idem.ttlMs and
+          (tonumber(existing.finishedAt or existing.updatedAt) + tonumber(idem.ttlMs) - now)
+        if not left then
+          redis.call('PERSIST', ik)
+        elseif left > 0 then
+          redis.call('PEXPIRE', ik, left)
+        else
+          redis.call('DEL', ik)
+          existing = nil
+        end
+      end
+    end
     local phase = existing and phase_of(existing)
     if existing and (IDEM_SCOPE[idem.scope] or IDEM_SCOPE.all)[phase] then
       local action = (IDEM_ACTION[idem.strategy] or {})[phase]
@@ -318,6 +343,8 @@ local function insert_run(r, now, idem)
           input = r.input or false,
           availableAt = r.availableAt or ms(now),
           deadlineAt = r.deadlineAt or false,
+          -- its wait starts over, so a rise from maxAge does too
+          boostedTo = false,
         }, now)
       end
       if action ~= 'replace' then
@@ -326,6 +353,9 @@ local function insert_run(r, now, idem)
         if existing.id ~= r.id then remember_made(r.id, existing) end
         return existing
       end
+      -- the key is the new run's before the old one finishes, so finishing
+      -- and retention treat the old run as one that no longer holds it
+      redis.call('SET', ik, r.id)
       update_run(existing.id, existing, {
         status = 'canceled',
         workerId = false,
@@ -356,7 +386,7 @@ local function insert_run(r, now, idem)
   fields.updatedAt = ms(now)
   if not fields.availableAt then fields.availableAt = ms(now) end
   if ik and idem then
-    fields.idemTtlMs = ms(idem.ttlMs)
+    if idem.ttlMs then fields.idemTtlMs = ms(idem.ttlMs) end
     fields.idemScope = idem.scope
   end
   apply(rkey(r.id), run, fields)

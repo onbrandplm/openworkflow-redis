@@ -345,6 +345,9 @@ after 150. That is the reason to leave large gaps between weights.
 
 `aging` is read by the process that claims. Give every worker the same value.
 
+Runs past their `maxAge` are raised at the start of a claim, up to 1,000 per
+claim; any beyond that are raised by the next one.
+
 ## Idempotency
 
 OpenWorkflow deduplicates runs created with an `idempotencyKey` for 24 hours
@@ -409,13 +412,28 @@ the key then stands for the new run.
 
 Two things to know:
 
-- A run started by a parent workflow step always gets the existing child back.
-  OpenWorkflow finds a child run again through its key.
+- A run started by a parent workflow step always gets the existing child back,
+  for as long as the child exists and whatever the `ttl`. OpenWorkflow finds a
+  child run again through its key.
 - With these rules on, a finished run that retention removes is still
   remembered until its `ttl` ends, without its input and output, so the key
   keeps working. Each remembered run costs a few hundred bytes until then;
   choose a shorter `ttl` if you create many keyed runs and remove them on
   completion. Without the rules, the key goes with the run, as in 1.0.0.
+
+### Upgrading from 1.0.0
+
+Stored data needs no migration, but upgrade every process before you set
+`workflows` or `idempotency`:
+
+- A 1.0.0 worker only claims Normal-priority runs. Runs at any other priority
+  wait until an upgraded worker claims them.
+- A 1.0.0 worker that finishes a run does not start its `ttl`, so that run's
+  key would never expire.
+- A keyed run created before the rules covered its workflow keeps the 1.0.0
+  lifetime (24 hours from creation) until the next create with its key. That
+  create brings it under the rules: no expiry while it runs, then the `ttl`
+  from when it finished.
 
 ## Polling
 
