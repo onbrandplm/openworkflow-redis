@@ -6,6 +6,18 @@ import { UpstashExecutor } from "./executor.js";
 
 export type { BackendOptions, KeepRuns } from "../backend.js";
 export { PayloadTooLargeError } from "../payload.js";
+export {
+  IdempotencyScope,
+  IdempotencyStrategy,
+  RunPriority,
+} from "../options.js";
+export type {
+  AgingConfig,
+  Duration,
+  IdempotencyConfig,
+  Priority,
+  WorkflowConfig,
+} from "../options.js";
 export { UpstashExecutor } from "./executor.js";
 
 /** Options of the Upstash REST transport. */
