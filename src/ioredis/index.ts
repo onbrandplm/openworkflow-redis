@@ -7,6 +7,18 @@ import { IoredisExecutor } from "./executor.js";
 export type { BackendOptions, KeepRuns } from "../backend.js";
 export { IoredisExecutor } from "./executor.js";
 export { PayloadTooLargeError } from "../payload.js";
+export {
+  IdempotencyScope,
+  IdempotencyStrategy,
+  RunPriority,
+} from "../options.js";
+export type {
+  AgingConfig,
+  Duration,
+  IdempotencyConfig,
+  Priority,
+  WorkflowConfig,
+} from "../options.js";
 
 /** Options of the ioredis transport. */
 export type BackendRedisOptions = BackendOptions & {

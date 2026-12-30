@@ -108,20 +108,47 @@ local function wake()
   redis.call('PUBLISH', P .. ':wake', '1')
 end
 
--- Keep the status, claim and deadline indexes in step with a run.
-local function index_run(id, old_status, run)
+-- Claim queues are per priority level. Normal uses the keys 1.0.0 used, so
+-- runs stored before priorities existed need no migration.
+local NORMAL = 100
+
+-- The level a run queues at: its priority, or what maxAge raised it to.
+local function level_of(run)
+  return tonumber(run.boostedTo or run.priority) or NORMAL
+end
+
+local function claim_queue(queue, level)
+  if level == NORMAL then return P .. ':claim:' .. queue end
+  return P .. ':claim:' .. queue .. ':' .. ms(level)
+end
+
+local function unqueue(id, level)
+  redis.call('ZREM', claim_queue('pending', level), id)
+  redis.call('ZREM', claim_queue('running', level), id)
+  redis.call('ZREM', P .. ':claim:boost', id)
+end
+
+-- Keep the status, claim and deadline indexes in step with a run. old_level
+-- is the level the run queued at before the change, when that changed.
+local function index_run(id, old_status, run, old_level)
   if old_status ~= run.status then
     if old_status then redis.call('ZREM', P .. ':runs:status:' .. old_status, id) end
     redis.call('ZADD', P .. ':runs:status:' .. run.status, run.createdAt, id)
   end
-  redis.call('ZREM', P .. ':claim:pending', id)
-  redis.call('ZREM', P .. ':claim:running', id)
+  local level = level_of(run)
+  unqueue(id, level)
+  if old_level and old_level ~= level then unqueue(id, old_level) end
   if TERMINAL[run.status] then
     redis.call('ZREM', P .. ':runs:deadline', id)
   else
     if run.availableAt then
       local queue = (run.status == 'pending') and 'pending' or 'running'
-      redis.call('ZADD', P .. ':claim:' .. queue, run.availableAt, id)
+      redis.call('ZADD', claim_queue(queue, level), run.availableAt, id)
+      if level ~= NORMAL then redis.call('ZADD', P .. ':claim:levels', level, ms(level)) end
+      if run.maxAgeMs and not run.boostedTo then
+        -- when this run will have waited its maxAge
+        redis.call('ZADD', P .. ':claim:boost', tonumber(run.availableAt) + tonumber(run.maxAgeMs), id)
+      end
     end
     if run.deadlineAt then
       redis.call('ZADD', P .. ':runs:deadline', run.deadlineAt, id)
@@ -136,9 +163,10 @@ local on_finish
 -- Change a run. The run argument is the table from get_run and is updated in place.
 local function update_run(id, run, changes, now)
   local old_status = run.status
+  local old_level = level_of(run)
   if changes.updatedAt == nil then changes.updatedAt = ms(now) end
   apply(rkey(id), run, changes)
-  index_run(id, old_status, run)
+  index_run(id, old_status, run, old_level)
   if TERMINAL[run.status] then
     if not TERMINAL[old_status] then on_finish(id, run, now) end
   elseif run.availableAt and not run.workerId then
@@ -189,26 +217,60 @@ end
 
 -- Record, for a short while and without payloads, the run a create with this
 -- request id resulted in.
-local function remember_made(request_id, run)
+local function remember_made(request_id, run, px)
   local kept = {}
   for field, v in pairs(run) do
     if not PAYLOAD[field] then kept[field] = v end
   end
-  redis.call('SET', P .. ':gone:' .. request_id, cjson.encode(kept), 'PX', RESEND_WINDOW_MS)
+  redis.call('SET', P .. ':gone:' .. request_id, cjson.encode(kept), 'PX', px or RESEND_WINDOW_MS)
 end
 
 --RETENTION--
 
+-- Which existing runs count as a duplicate, by scope and by how far the
+-- existing run has got.
+local IDEM_SCOPE = {
+  pending = { pending = true },
+  active = { pending = true, running = true },
+  completed = { pending = true, running = true, completed = true },
+  all = { pending = true, running = true, completed = true, failed = true, canceled = true },
+}
+
+-- What happens to a duplicate that counts; anything not listed is returned.
+local IDEM_ACTION = {
+  updatePending = { pending = 'update' },
+  cancelAndReplace = { pending = 'replace', running = 'replace' },
+  supersede = { pending = 'update', running = 'replace' },
+}
+
+-- How far a run has got: pending until first claimed, running until it
+-- finishes (a run waiting for a retry has started), then how it ended.
+local function phase_of(run)
+  if run.status == 'succeeded' then return 'completed' end
+  if TERMINAL[run.status] then return run.status end
+  if run.status == 'pending' and run.attempts == '0' then return 'pending' end
+  return 'running'
+end
+
 on_finish = function(id, run, now)
+  -- the idempotency lifetime starts now, if a finished run counts at all
+  if run.idempotencyKey and run.idemTtlMs then
+    local ik = idem_key(run.workflowName, run.idempotencyKey)
+    if redis.call('GET', ik) == id then
+      local scope = IDEM_SCOPE[run.idemScope or 'all'] or IDEM_SCOPE.all
+      if scope[phase_of(run)] then
+        redis.call('PEXPIRE', ik, run.idemTtlMs)
+      else
+        redis.call('DEL', ik)
+      end
+    end
+  end
   if run.parentStepAttemptId and run.parentStepAttemptNamespaceId == run.namespaceId then
     wake_parent_step(run.parentStepAttemptId, run.namespaceId, id, now)
   end
   after_finish(id, run, now)
 end
 
--- Insert a pending run from a table of fields. With dedupe, a run with the
--- same workflow name and idempotency key created at or after idem_cutoff is
--- returned instead.
 -- A run this id was already given to: the run itself, or what was kept of it
 -- if retention has removed it since. A client that lost the reply to a
 -- create sends the create again; it must get that run, not a second one.
@@ -224,24 +286,65 @@ local function made_run(id)
   return kept
 end
 
-local function insert_run(r, now, dedupe, idem_period_ms, idem_cutoff)
-  if r.idempotencyKey then
-    local ik = idem_key(r.workflowName, r.idempotencyKey)
-    if dedupe then
-      local existing_id = redis.call('GET', ik)
-      if existing_id then
-        local existing = get_run(existing_id)
-        -- the window is measured on the caller's clock, as the SQL backends do
-        if existing and tonumber(existing.createdAt) >= tonumber(idem_cutoff) then
-          -- this request made no run of its own; if it is sent again after
-          -- retention removed the existing one, it must still not make one
-          if existing_id ~= r.id then remember_made(r.id, existing) end
-          return existing
-        end
+-- Insert a pending run from a table of fields.
+-- idem is { ttlMs, scope, strategy } for a create that deduplicates on the
+-- run's idempotency key by the configured rules, { legacy, periodMs, cutoff }
+-- for one that does it OpenWorkflow's way, and absent otherwise.
+local function insert_run(r, now, idem)
+  local ik = r.idempotencyKey and idem_key(r.workflowName, r.idempotencyKey)
+  if ik and idem and idem.legacy then
+    -- no idempotency option applies: a run with this key created at or after
+    -- the cutoff is returned, as OpenWorkflow's SQL backends do. The window
+    -- is measured on the caller's clock, like theirs.
+    local existing_id = redis.call('GET', ik)
+    if existing_id then
+      local existing = get_run(existing_id)
+      if existing and tonumber(existing.createdAt) >= tonumber(idem.cutoff) then
+        if existing_id ~= r.id then remember_made(r.id, existing) end
+        return existing
       end
-      redis.call('SET', ik, r.id, 'PX', idem_period_ms)
-    else
-      redis.call('SET', ik, r.id, 'PX', idem_period_ms, 'NX')
+    end
+    redis.call('SET', ik, r.id, 'PX', idem.periodMs)
+    idem = nil
+  elseif ik and idem then
+    local existing_id = redis.call('GET', ik)
+    -- the run, or what was kept of it if retention removed it
+    local existing = existing_id and made_run(existing_id)
+    local phase = existing and phase_of(existing)
+    if existing and (IDEM_SCOPE[idem.scope] or IDEM_SCOPE.all)[phase] then
+      local action = (IDEM_ACTION[idem.strategy] or {})[phase]
+      if action == 'update' then
+        update_run(existing.id, existing, {
+          input = r.input or false,
+          availableAt = r.availableAt or ms(now),
+          deadlineAt = r.deadlineAt or false,
+        }, now)
+      end
+      if action ~= 'replace' then
+        -- this request made no run of its own; sent again, it must still
+        -- not make one, nor update twice
+        if existing.id ~= r.id then remember_made(r.id, existing) end
+        return existing
+      end
+      update_run(existing.id, existing, {
+        status = 'canceled',
+        workerId = false,
+        availableAt = false,
+        finishedAt = ms(now),
+      }, now)
+    end
+    -- no expiry while the run is going: on_finish starts the lifetime
+    redis.call('SET', ik, r.id)
+  elseif ik then
+    redis.call('SET', ik, r.id, 'NX')
+  end
+  -- a child takes its parent's priority when that is higher
+  local parent_run_id = nil
+  if r.parentStepAttemptId and r.parentStepAttemptNamespaceId == r.namespaceId then
+    parent_run_id = redis.call('HGET', skey(r.parentStepAttemptId), 'workflowRunId')
+    if parent_run_id then
+      local inherited = tonumber(redis.call('HGET', rkey(parent_run_id), 'priority')) or NORMAL
+      if inherited > (tonumber(r.priority) or NORMAL) then r.priority = ms(inherited) end
     end
   end
   local run = {}
@@ -252,17 +355,18 @@ local function insert_run(r, now, dedupe, idem_period_ms, idem_cutoff)
   fields.createdAt = ms(now)
   fields.updatedAt = ms(now)
   if not fields.availableAt then fields.availableAt = ms(now) end
+  if ik and idem then
+    fields.idemTtlMs = ms(idem.ttlMs)
+    fields.idemScope = idem.scope
+  end
   apply(rkey(r.id), run, fields)
   redis.call('ZADD', P .. ':runs:all', run.createdAt, r.id)
   redis.call('ZADD', P .. ':runs:wf:' .. run.workflowName, run.createdAt, r.id)
   index_run(r.id, nil, run)
-  if run.parentStepAttemptId and run.parentStepAttemptNamespaceId == run.namespaceId then
-    local parent_step = redis.call('HGET', skey(run.parentStepAttemptId), 'workflowRunId')
-    if parent_step then
-      redis.call('SADD', P .. ':run:' .. parent_step .. ':children', r.id)
-      redis.call('HSET', rkey(r.id), 'parentRunId', parent_step)
-      run.parentRunId = parent_step
-    end
+  if parent_run_id then
+    redis.call('SADD', P .. ':run:' .. parent_run_id .. ':children', r.id)
+    redis.call('HSET', rkey(r.id), 'parentRunId', parent_run_id)
+    run.parentRunId = parent_run_id
   end
   wake()
   return run

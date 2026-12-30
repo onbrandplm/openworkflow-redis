@@ -54,6 +54,8 @@ import type { ClaimManyResult, ClaimRequest } from "./claim.js";
 import type { RedisExecutor } from "./executor.js";
 import { keys } from "./keys.js";
 import type { Keys } from "./keys.js";
+import { RunPriority, RunRules } from "./options.js";
+import type { ResolvedRunRules, RunRulesOptions } from "./options.js";
 import {
   byteLength,
   CHUNK_MARKER_PREFIX,
@@ -80,7 +82,7 @@ import type { Row } from "./rows.js";
 export type KeepRuns = boolean | number | { age?: number; count?: number };
 
 /** Options shared by every transport. */
-export interface BackendOptions {
+export interface BackendOptions extends RunRulesOptions {
   /** Namespace of this backend's runs. Default `"default"`. */
   namespaceId?: string;
   /** First part of every key. Default `"ow"`. */
@@ -127,8 +129,10 @@ export class BackendCore implements Backend {
   protected readonly oversizedPayload: OversizedPolicy;
   protected readonly keyPrefix: string;
   protected readonly claims: ClaimBatcher;
-  /** Retention options as scripts take them (ARGV[2]). */
+  /** Retention and aging options as scripts take them (ARGV[2]). */
   protected readonly retention: string;
+  /** Priority and idempotency settings per workflow. */
+  protected readonly rules: RunRules;
 
   /**
    * @param executor - Transport
@@ -146,10 +150,12 @@ export class BackendCore implements Backend {
     this.keyPrefix = options.keyPrefix ?? "ow";
     this.keys = keys(this.keyPrefix, this.namespaceId);
     // nulls are dropped: cjson would decode them as a truthy sentinel
+    this.rules = new RunRules(options);
     this.retention = JSON.stringify(
       {
         complete: normalizeKeep(options.removeOnComplete),
         fail: normalizeKeep(options.removeOnFail),
+        aging: this.rules.aging,
       },
       (_key, value: unknown) => value ?? undefined,
     );
@@ -393,6 +399,26 @@ export class BackendCore implements Backend {
       parentStepAttemptId: params.parentStepAttemptId ?? undefined,
       availableAt: toMs(params.availableAt),
       deadlineAt: toMs(params.deadlineAt),
+      ...this.priorityFields(params.workflowName),
+    };
+  }
+
+  /**
+   * The priority fields of a new run. A Normal run stores none, like a run
+   * created before priorities existed.
+   * @param workflowName - Workflow name
+   * @returns Fields for the insert script
+   */
+  private priorityFields(workflowName: string): {
+    priority?: string;
+    maxAgeMs?: string;
+  } {
+    const { priority, maxAgeMs } = this.rules.for(workflowName);
+    return {
+      ...(priority === RunPriority.Normal
+        ? {}
+        : { priority: String(priority) }),
+      ...(maxAgeMs === undefined ? {} : { maxAgeMs: String(maxAgeMs) }),
     };
   }
 
@@ -402,13 +428,38 @@ export class BackendCore implements Backend {
     const row = asRow(
       await this.call("owCreateRun", {
         run: await this.runFields(randomUUID(), params),
-        dedupe: true,
-        idemPeriodMs: DEFAULT_RUN_IDEMPOTENCY_PERIOD_MS,
-        idemCutoff: Date.now() - DEFAULT_RUN_IDEMPOTENCY_PERIOD_MS,
+        idem: this.idempotencyFor(params),
       }),
     );
     if (!row) throw new Error("Failed to create workflow run");
     return await this.toRun(row);
+  }
+
+  /**
+   * The idempotency rules of a create. OpenWorkflow finds a child run again
+   * through its key, so a run created by a parent step always gets the
+   * existing run back, whatever its workflow is configured to do.
+   * @param params - Run parameters
+   * @returns Rules for the insert script
+   */
+  private idempotencyFor(
+    params: Readonly<CreateWorkflowRunParams>,
+  ):
+    | NonNullable<ResolvedRunRules["idem"]>
+    | { legacy: true; periodMs: number; cutoff: number } {
+    const { idem } = this.rules.for(params.workflowName);
+    if (!idem) {
+      // no idempotency option applies: as OpenWorkflow's other backends do,
+      // a key holds for a day from the run's creation, on this clock
+      return {
+        legacy: true,
+        periodMs: DEFAULT_RUN_IDEMPOTENCY_PERIOD_MS,
+        cutoff: Date.now() - DEFAULT_RUN_IDEMPOTENCY_PERIOD_MS,
+      };
+    }
+    return params.parentStepAttemptId === null
+      ? idem
+      : { ttlMs: idem.ttlMs, scope: "all", strategy: "returnExisting" };
   }
 
   async getWorkflowRun(
@@ -971,6 +1022,8 @@ export class BackendCore implements Backend {
         ),
       ),
       runId: randomUUID(),
+      priority: this.priorityFields(row["workflowName"] ?? "").priority,
+      maxAgeMs: this.priorityFields(row["workflowName"] ?? "").maxAgeMs,
     }));
     const count = await this.call("owEnqueueScheduled", {
       before,

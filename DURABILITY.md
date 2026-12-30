@@ -125,6 +125,9 @@ Not bounded by retention:
   send with the same signal name and key returns those runs and delivers
   nothing; after that it is a new send. The SQL backends keep the record for
   as long as the signal row exists.
+- Idempotency records of removed runs, when `idempotency` rules are on. A
+  keyed run that retention removes is remembered, without its payloads, until
+  its `ttl` ends.
 - Runs that finished while the retention option was unset. Setting the option
   later does not go back for them.
 

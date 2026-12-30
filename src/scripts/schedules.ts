@@ -111,7 +111,7 @@ local rows = {}
 for _, id in ipairs(ids) do
   local schedule = hgetall(P .. ':sched:' .. id)
   if schedule then
-    rows[#rows + 1] = { id = id, cron = schedule.cron, timezone = schedule.timezone, nextRunAt = schedule.nextRunAt }
+    rows[#rows + 1] = { id = id, workflowName = schedule.workflowName, cron = schedule.cron, timezone = schedule.timezone, nextRunAt = schedule.nextRunAt }
   else
     redis.call('ZREM', P .. ':scheds:due', id)
   end
@@ -122,7 +122,7 @@ return rows_reply(rows)
   // Enqueue one run per due schedule and advance it, skipping schedules
   // another dispatcher already advanced or whose definition changed since
   // "next" was computed from it.
-  // { before, namespaceId, items: [{ id, expectNext, cron, timezone, next, runId }] } -> count
+  // { before, namespaceId, items: [{ id, expectNext, cron, timezone, next, runId, priority?, maxAgeMs? }] } -> count
   owEnqueueScheduled: String.raw`
 local a = cjson.decode(ARGV[1])
 local now = now_ms()
@@ -144,8 +144,10 @@ for _, item in ipairs(a.items) do
       config = '{}',
       workflowScheduleId = item.id,
       availableAt = a.before,
+      priority = item.priority,
+      maxAgeMs = item.maxAgeMs,
     }
-    insert_run(run, now, false, 0, 0)
+    insert_run(run, now, nil)
     -- the input may be chunked: copy it as stored
     if schedule.input then
       redis.call('HSET', rkey(item.runId), 'input', schedule.input)
@@ -168,7 +170,7 @@ local now = now_ms()
 local made = made_run(a.run.id)
 if made then return cjson.encode(made) end
 if not uploads_ready(a.run) then return redis.error_reply(UPLOAD_INCOMPLETE) end
-local run = insert_run(a.run, now, false, 0, 0)
+local run = insert_run(a.run, now, nil)
 if a.stepIndex then
   local next_id = 1
   for _, member in ipairs(redis.call('ZRANGE', P .. ':steps:' .. a.sourceId, 0, -1)) do

@@ -119,6 +119,9 @@ Both transports take:
 | `oversizedPayload` | `"error"`   | What to do with a larger payload: `"error"`, `"chunk"` or `"replay"`.   |
 | `removeOnComplete` | `false`     | Which completed runs to keep. See Retention.                            |
 | `removeOnFail`     | `false`     | Which failed and canceled runs to keep. See Retention.                  |
+| `workflows`        | none        | Priority, `maxAge` and idempotency rules by workflow name. See below.   |
+| `aging`            | off         | How waiting runs gain priority. See Priority.                           |
+| `idempotency`      | none        | Default rules for runs created with an idempotency key. See below.      |
 
 `openworkflow-redis/ioredis` also takes:
 
@@ -243,6 +246,176 @@ What you give up when runs are removed:
 - The idempotency key of a removed run no longer deduplicates; the same key
   starts a new run.
 - A removed run cannot be rerun.
+
+## Priority
+
+OpenWorkflow has no run priority, and its client cannot pass one. This backend
+decides the order in which runs are claimed, so you set a priority per
+workflow name on the backend:
+
+```ts
+import { BackendRedis, RunPriority } from "openworkflow-redis/ioredis";
+
+const backend = new BackendRedis({
+  redis,
+  workflows: {
+    "password-reset-email": { priority: "Urgent" },
+    "nightly-cleanup": { priority: RunPriority.Lowest },
+    "export-report": { priority: "Low", maxAge: "10m" },
+  },
+});
+```
+
+![Priority weights](docs/priority-weights.png)
+
+| Name        | Weight | Intended use                                                 |
+| ----------- | ------ | ------------------------------------------------------------ |
+| `Immediate` | 1000   | Run at the next available opportunity.                       |
+| `Urgent`    | 500    | Time-sensitive work that should bypass ordinary queued work. |
+| `Highest`   | 300    | Important work that should precede other standard work.      |
+| `High`      | 200    | Elevated priority, typically user-initiated work.            |
+| `Normal`    | 100    | The default.                                                 |
+| `Low`       | 50     | Background processing that is not time-sensitive.            |
+| `Lowest`    | 10     | Opportunistic processing, maintenance, housekeeping.         |
+
+A priority is one of these names or any whole number from 0 to 1,000,000.
+Priority weights are arbitrary numbers that set the relative importance of a
+run. They are not percentages or multipliers of processing speed.
+
+The rules:
+
+- **Priority first.** Among runs that are due, the highest priority is claimed
+  first.
+- **Then the usual order.** At equal priority, a run that has never been
+  claimed goes before a resumed one, then the earliest `availableAt`, then the
+  earliest created. For runs created without a delay that is creation order.
+- **Non-preemptive.** A higher priority does not interrupt a run that is
+  already executing. It goes ahead of everything queued and waits for a free
+  worker slot.
+- **Scheduled execution.** A run is not claimed before its `availableAt`,
+  whatever its priority.
+- **Retries and resumes** keep the run's priority and respect the backoff or
+  sleep.
+- **Child workflows** take their parent's priority when it is higher than
+  their own workflow's.
+- **Scheduled runs and reruns** use their workflow's priority.
+
+The priority is fixed when the run is created. Runs stored by version 1.0.0
+are Normal.
+
+### Aging
+
+Without aging, the size of the gap between two weights does not matter: 101
+beats 100 as surely as 1000 does, and a steady stream of high-priority runs
+can keep low-priority ones waiting for ever. Aging raises the effective
+priority of a run the longer it waits:
+
+```ts
+new BackendRedis({
+  redis,
+  aging: {
+    rate: 1, // points gained per second of waiting
+    maxPriority: "Highest", // the default
+  },
+  workflows: {
+    "urgent-report": { priority: "High", maxAge: "2s" },
+  },
+});
+```
+
+| Option                   | Default     | Meaning                                                                              |
+| ------------------------ | ----------- | ------------------------------------------------------------------------------------ |
+| `aging.rate`             | `0` (off)   | Priority points a waiting run gains per second.                                      |
+| `aging.maxPriority`      | `"Highest"` | The most aging or `maxAge` raises a run to.                                          |
+| `workflows[name].maxAge` | none        | After waiting this long the run is raised to `aging.maxPriority`, whatever the rate. |
+
+`maxAge` is a number of milliseconds or a duration string in OpenWorkflow's
+format (`"100ms"`, `"5s"`, `"2m"`, `"1h"`, `"1d"`, `"1w"`, `"1mo"`, `"1y"`).
+
+Waiting is counted from the run's `availableAt`, which for a new run is when
+it was created. It starts again each time the run is claimed, so a run that
+sleeps or retries waits afresh from its new `availableAt`. A run whose own
+priority is at or above `maxPriority` does not age, so with the default cap an
+aged run never overtakes an Urgent or Immediate one.
+
+The larger the gap between two priority levels, the longer a lower-priority
+run must wait before it overtakes a higher one. With `rate: 1`, a Low run (50)
+passes a newly created Normal run (100) after 50 seconds and a High one (200)
+after 150. That is the reason to leave large gaps between weights.
+
+`aging` is read by the process that claims. Give every worker the same value.
+
+## Idempotency
+
+OpenWorkflow deduplicates runs created with an `idempotencyKey` for 24 hours
+from creation. If you set no `idempotency` option, this backend does the same.
+Setting `idempotency`, for every workflow or for one, turns on the rules
+below for the workflows it covers:
+
+```ts
+new BackendRedis({
+  redis,
+  idempotency: { ttl: "24h" },
+  workflows: {
+    "sync-account": { idempotency: { scope: "active", strategy: "supersede" } },
+    "send-receipt": { idempotency: { ttl: "7d" } },
+  },
+});
+```
+
+A workflow's settings override the root ones field by field.
+
+| Option     | Default            | Meaning                                                                  |
+| ---------- | ------------------ | ------------------------------------------------------------------------ |
+| `ttl`      | `"24h"`            | How long a finished run still counts. Milliseconds or a duration string. |
+| `scope`    | `"all"`            | Which existing runs count as a duplicate.                                |
+| `strategy` | `"returnExisting"` | What happens to an existing run that counts.                             |
+
+`ttl` applies only to finished runs and starts when the run finishes. A run
+that is still going counts for as long as it takes.
+
+A run is **pending** until it is first claimed and **running** from then until
+it finishes, including while it sleeps or waits for a retry.
+
+| `scope`     | Runs that count             |
+| ----------- | --------------------------- |
+| `pending`   | pending                     |
+| `active`    | pending, running            |
+| `completed` | pending, running, completed |
+| `all`       | every status                |
+
+An existing run that does not count is left alone. A new run is created and
+the key then stands for the new run.
+
+| Existing run | `returnExisting` | `updatePending` | `cancelAndReplace` | `supersede` |
+| ------------ | ---------------- | --------------- | ------------------ | ----------- |
+| pending      | return           | update          | replace            | update      |
+| running      | return           | return          | replace            | replace     |
+| finished     | return           | return          | return             | return      |
+
+- **update** replaces the pending run's input, `availableAt` and `deadlineAt`
+  with the new request's, and returns that run.
+- **replace** cancels the existing run, creates a new one and returns the new
+  one. A canceled run stops at its next step, as with `cancelWorkflowRun`.
+
+| Use case                | `scope`   | `strategy`         |
+| ----------------------- | --------- | ------------------ |
+| Traditional idempotency | `all`     | `returnExisting`   |
+| Singleton execution     | `active`  | `returnExisting`   |
+| Queue deduplication     | `pending` | `returnExisting`   |
+| Coalescing, debouncing  | `pending` | `updatePending`    |
+| Cancel in progress      | `active`  | `cancelAndReplace` |
+| Latest input wins       | `active`  | `supersede`        |
+
+Two things to know:
+
+- A run started by a parent workflow step always gets the existing child back.
+  OpenWorkflow finds a child run again through its key.
+- With these rules on, a finished run that retention removes is still
+  remembered until its `ttl` ends, without its input and output, so the key
+  keeps working. Each remembered run costs a few hundred bytes until then;
+  choose a shorter `ttl` if you create many keyed runs and remove them on
+  completion. Without the rules, the key goes with the run, as in 1.0.0.
 
 ## Polling
 

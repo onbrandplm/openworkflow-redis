@@ -37,8 +37,11 @@ local function remove_run(id)
   redis.call('DEL', P .. ':steps:' .. id, P .. ':steps:' .. id .. ':replayed',
     P .. ':run:' .. id .. ':rsteps', P .. ':run:' .. id .. ':children')
   redis.call('ZREM', P .. ':runs:all', id)
-  redis.call('ZREM', P .. ':claim:pending', id)
-  redis.call('ZREM', P .. ':claim:running', id)
+  unqueue(id, NORMAL)
+  if run then
+    unqueue(id, level_of(run))
+    if run.priority then unqueue(id, tonumber(run.priority)) end
+  end
   redis.call('ZREM', P .. ':runs:deadline', id)
   redis.call('ZREM', P .. ':runs:done:completed', id)
   redis.call('ZREM', P .. ':runs:done:failed', id)
@@ -46,14 +49,26 @@ local function remove_run(id)
     redis.call('ZREM', P .. ':runs:status:' .. run.status, id)
     redis.call('ZREM', P .. ':runs:wf:' .. run.workflowName, id)
     if run.parentRunId then redis.call('SREM', P .. ':run:' .. run.parentRunId .. ':children', id) end
+  end
+  if run then
+    -- how long a create may still ask for this run: a repeat of the create
+    -- that made it, or another create with its idempotency key
+    local keep_ms = 0
+    if now_ms() - tonumber(run.createdAt) < RESEND_WINDOW_MS then keep_ms = RESEND_WINDOW_MS end
     if run.idempotencyKey then
       local ik = idem_key(run.workflowName, run.idempotencyKey)
-      if redis.call('GET', ik) == id then redis.call('DEL', ik) end
+      if redis.call('GET', ik) == id then
+        local left = redis.call('PTTL', ik)
+        if run.parentStepAttemptId or not run.idemTtlMs or left <= 0 then
+          -- a child's key is only ever used by its parent's step; without
+          -- idempotency rules the key goes with the run, as before them
+          redis.call('DEL', ik)
+        elseif left > keep_ms then
+          keep_ms = left
+        end
+      end
     end
-  end
-  if run and now_ms() - tonumber(run.createdAt) < RESEND_WINDOW_MS then
-    -- a create sent again must still find the run it made (see made_run)
-    remember_made(id, run)
+    if keep_ms > 0 then remember_made(id, run, keep_ms) end
   end
   delete_record(rkey(id), run)
 end

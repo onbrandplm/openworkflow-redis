@@ -32,36 +32,111 @@ end
 -- how many more expired runs this claim may fail while looking for work
 local expired_budget = 1000
 
--- the next run to claim: pending before running, then by availableAt, then createdAt
-local function next_claimable()
-  for _, queue in ipairs({ P .. ':claim:pending', P .. ':claim:running' }) do
-    while true do
-      local first = redis.call('ZRANGEBYSCORE', queue, '-inf', now, 'LIMIT', 0, 1, 'WITHSCORES')
-      if #first == 0 then break end
-      local ties = redis.call('ZRANGEBYSCORE', queue, first[2], first[2], 'LIMIT', 0, 64)
-      local best, best_run, stale = nil, nil, false
-      for _, id in ipairs(ties) do
-        local run = get_run(id)
-        if not run or not ACTIVE[run.status] then
-          redis.call('ZREM', queue, id)
-          stale = true
-        elseif run.deadlineAt and tonumber(run.deadlineAt) <= now then
-          -- Past its deadline and beyond what the sweep above got to: fail
-          -- it instead of claiming it, a bounded number per claim. Past that
-          -- the claim stops, and the next poll carries on.
-          if expired_budget <= 0 then return nil, nil end
-          expired_budget = expired_budget - 1
-          fail_expired(id, run)
-          stale = true
-        elseif not best_run or tonumber(run.createdAt) < tonumber(best_run.createdAt) then
-          best, best_run = id, run
-        end
-      end
-      if best then return best, best_run end
-      if not stale then break end
+-- aging, as the claiming backend is configured: points gained per second of
+-- waiting, and the level aging or maxAge raises a run to at most
+local aging = RET.aging or {}
+local rate = tonumber(aging.rate) or 0
+local cap = tonumber(aging.max) or 300
+
+-- raise runs that have waited their maxAge, a bounded number per claim
+for _, id in ipairs(redis.call('ZRANGEBYSCORE', P .. ':claim:boost', '-inf', now, 'LIMIT', 0, 100)) do
+  redis.call('ZREM', P .. ':claim:boost', id)
+  local run = get_run(id)
+  if run and ACTIVE[run.status] and run.availableAt and not run.boostedTo then
+    local level = level_of(run)
+    if level < cap then
+      apply(rkey(id), run, { boostedTo = ms(cap) })
+      index_run(id, run.status, run, level)
     end
   end
-  return nil, nil
+end
+
+-- the levels in use, highest first; one whose queues are empty is dropped
+local levels = {}
+local seen_normal = false
+for _, member in ipairs(redis.call('ZREVRANGE', P .. ':claim:levels', 0, -1)) do
+  local level = tonumber(member)
+  if redis.call('ZCARD', claim_queue('pending', level)) + redis.call('ZCARD', claim_queue('running', level)) == 0 then
+    redis.call('ZREM', P .. ':claim:levels', member)
+  else
+    if level < NORMAL and not seen_normal then
+      levels[#levels + 1] = NORMAL
+      seen_normal = true
+    end
+    levels[#levels + 1] = level
+  end
+end
+if not seen_normal then levels[#levels + 1] = NORMAL end
+
+-- set when the budget for failing expired runs ran out: the claim stops
+local exhausted = false
+
+-- the first claimable run of one queue: by availableAt, then createdAt
+local function head_of(queue)
+  while true do
+    local first = redis.call('ZRANGEBYSCORE', queue, '-inf', now, 'LIMIT', 0, 1, 'WITHSCORES')
+    if #first == 0 then return nil, nil end
+    local ties = redis.call('ZRANGEBYSCORE', queue, first[2], first[2], 'LIMIT', 0, 64)
+    local best, best_run, stale = nil, nil, false
+    for _, id in ipairs(ties) do
+      local run = get_run(id)
+      if not run or not ACTIVE[run.status] then
+        redis.call('ZREM', queue, id)
+        stale = true
+      elseif run.deadlineAt and tonumber(run.deadlineAt) <= now then
+        -- Past its deadline and beyond what the sweep above got to: fail
+        -- it instead of claiming it, a bounded number per claim. Past that
+        -- the claim stops, and the next poll carries on.
+        if expired_budget <= 0 then
+          exhausted = true
+          return nil, nil
+        end
+        expired_budget = expired_budget - 1
+        fail_expired(id, run)
+        stale = true
+      elseif not best_run or tonumber(run.createdAt) < tonumber(best_run.createdAt) then
+        best, best_run = id, run
+      end
+    end
+    if best then return best, best_run end
+    if not stale then return nil, nil end
+  end
+end
+
+-- The next run to claim: highest effective priority; at equal priority a
+-- run never claimed before a resumed one, then by availableAt, then
+-- createdAt. A level's effective priority grows with how long its head has
+-- waited, up to the cap; the head of a queue has waited longest.
+local function next_claimable()
+  local best, best_run, best_rank = nil, nil, nil
+  for _, level in ipairs(levels) do
+    -- levels come highest first: nothing lower can reach a level above the cap
+    if best and (rate == 0 or best_rank[1] > cap) then break end
+    for order, queue in ipairs({ 'pending', 'running' }) do
+      local id, run = head_of(claim_queue(queue, level))
+      if exhausted then return nil, nil end
+      if id then
+        local effective = level
+        if rate > 0 and level < cap then
+          effective = math.min(cap, level + rate * (now - tonumber(run.availableAt)) / 1000)
+        end
+        local rank = { effective, -order, -tonumber(run.availableAt), -tonumber(run.createdAt) }
+        local better = best == nil
+        if not better then
+          for i = 1, 4 do
+            if rank[i] ~= best_rank[i] then
+              better = rank[i] > best_rank[i]
+              break
+            end
+          end
+        end
+        if better then best, best_run, best_rank = id, run, rank end
+        -- without aging the first run found at the highest level is the one
+        if rate == 0 then break end
+      end
+    end
+  end
+  return best, best_run
 end
 
 -- A client that lost the reply to a claim sends the same claim again. Its
@@ -89,6 +164,8 @@ else
       workerId = worker_id,
       availableAt = ms(now + a.leaseMs),
       startedAt = run.startedAt or ms(now),
+      -- a rise from maxAge is used up by this claim
+      boostedTo = false,
     }, now)
     claimed[#claimed + 1] = { workerId = worker_id, run = run }
     leases[#leases + 1] = { worker_id, id, run.attempts }
@@ -102,7 +179,12 @@ after_claim(now)
 
 local reply = { runs = claimed, n = #claimed, now = now }
 -- the next moment a claim could find work, or a deadline has to be enforced
-for _, queue in ipairs({ P .. ':claim:pending', P .. ':claim:running', P .. ':runs:deadline' }) do
+local heads = { P .. ':runs:deadline' }
+for _, level in ipairs(levels) do
+  heads[#heads + 1] = claim_queue('pending', level)
+  heads[#heads + 1] = claim_queue('running', level)
+end
+for _, queue in ipairs(heads) do
   local head = redis.call('ZRANGE', queue, 0, 0, 'WITHSCORES')
   if #head > 0 then
     local score = tonumber(head[2])
